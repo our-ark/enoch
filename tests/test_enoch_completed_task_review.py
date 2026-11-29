@@ -23,11 +23,11 @@ from enoch.app.core import (
     CI_REPAIR_TRIGGER,
     EnochApplication,
     TaskContextSnapshot,
-    _review_numbers_in_text,
 )
 from enoch.app.execution_context import CURRENT_TASK_ID, CURRENT_TASK_WORKER_ID
 from enoch.app.pending_merges import load_ci_watches, load_pending_merges
 from enoch.app.reporting import _format_task_list_item
+from enoch.app.reviews import _review_numbers_in_text
 from enoch.identity import load_identity
 from enoch.providers.contracts import AgentRuntimeTimedOut
 from enoch.providers.forge import ForgeProviderError
@@ -158,7 +158,9 @@ class CompletedTaskReviewTests(unittest.TestCase):
         forge = self._forge()
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(app, "Opened the PR from the task branch; CI is green.")
 
         self._assert_recorded_and_watched(finished)
@@ -255,7 +257,9 @@ class CompletedTaskReviewTests(unittest.TestCase):
         forge = self._forge()
         app = self._app(forge)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(app, "Task done: opened PR #91; CI including descent is green.")
 
         self._assert_recorded_and_watched(finished)
@@ -277,7 +281,9 @@ class CompletedTaskReviewTests(unittest.TestCase):
         chat = _Chat()
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(app, "Opened #77 for this.")
 
         self._assert_not_attributed(app, finished, forge)
@@ -322,7 +328,9 @@ class CompletedTaskReviewTests(unittest.TestCase):
         chat = _Chat()
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(
                 app,
                 f"Nothing to do; {URL} (PR #91) already covers it.",
@@ -356,7 +364,9 @@ class CompletedTaskReviewTests(unittest.TestCase):
         forge.provider.list_fn.side_effect = ForgeProviderError("GitHub is down")
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(app, "Opened PR #91.")
 
         self._assert_not_attributed(app, finished, forge)
@@ -373,7 +383,7 @@ class CompletedTaskReviewTests(unittest.TestCase):
             app, "_completed_task_needs_review_lookup", return_value=True
         ), patch.object(
             app, "_task_branch_tip", side_effect=RuntimeError("git exploded")
-        ), patch("enoch.app.core._record_system_event") as events:
+        ), patch("enoch.app.reviews._record_system_event") as events:
             self.assertEqual(app._reviews_published_by(running, "done", completed=True), ())
         self.assertEqual(len(self._events(events, "task_review_attribution_failed")), 1)
 
@@ -418,7 +428,7 @@ class CompletedTaskReviewTests(unittest.TestCase):
             app, "_run_direct_work", side_effect=_runs_on_branch(app, "Finished the work.")
         ), patch.object(app, "_remote_branch_revision", return_value="head-91") as remote, patch(
             "enoch.app.core._record_system_event"
-        ) as events:
+        ) as events, patch("enoch.app.reviews._record_system_event", events):
             app._run_task_job(retry)
 
         finished = app.workflow.find(retry.id)
