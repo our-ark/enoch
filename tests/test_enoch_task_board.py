@@ -123,17 +123,24 @@ def _reviews(*pairs: tuple[int, str]) -> tuple[BoardReview, ...]:
     return tuple(BoardReview(number, status) for number, status in pairs)
 
 
-def _watch(number: int, status: str, *, authoritative: bool | None = True) -> WatchedReview:
-    url = f"https://github.com/our-ark/enoch/pull/{number}"
+def _watch(
+    number: int,
+    status: str,
+    *,
+    authoritative: bool | None = True,
+    repository: str = "our-ark/enoch",
+    settled: bool = True,
+) -> WatchedReview:
+    url = f"https://github.com/{repository}/pull/{number}"
     return WatchedReview(
         number=number,
         url=url,
-        repository="our-ark/enoch",
+        repository=repository,
         review_id=url,
         chat_id=42,
         task_id=number,
         started_at="2026-11-24T13:00:00Z",
-        settled=True,
+        settled=settled,
         board_status=status,
         authoritative=authoritative,
     )
@@ -279,78 +286,220 @@ class TaskBoardRenderTests(unittest.TestCase):
         self.assertNotEqual(first.text, later.text)
         self.assertEqual(first.digest, later.digest)
 
-    def test_open_prs_line_orders_problems_then_ready_then_ci(self) -> None:
-        reviews = _reviews(
-            (101, "ci"),
-            (98, "ready"),
-            (97, "failed"),
-            (99, "blocked"),
-            (96, "failed"),
+    def _needs_you_line(self, text: str) -> str | None:
+        rows = [row for row in text.splitlines() if row.startswith("Needs you")]
+        self.assertLessEqual(len(rows), 1)
+        return rows[0] if rows else None
+
+    def test_needs_you_line_renders_each_reason(self) -> None:
+        cases = (
+            (BoardReview(90, "ready"), "#90 ready, say merge #90"),
+            (BoardReview(91, "behind"), "#91 out of date, say merge #91"),
+            (BoardReview(92, "failed"), "#92 CI red"),
+            (BoardReview(93, "failed", stop_reason="exhausted", fix_attempts=1), "#93 CI red, fixes used up"),
+            (BoardReview(94, "failed", merge_stopped="fix-attempts-exhausted"), "#94 CI red, fixes used up"),
+            (BoardReview(95, "failed", stop_reason="main-failure"), "#95 CI fails on base too"),
+            (BoardReview(96, "failed", merge_stopped="main-failure"), "#96 CI fails on base too"),
+            (BoardReview(97, "conflicts"), "#97 merge conflict"),
+            (BoardReview(98, "draft"), "#98 draft"),
+            (BoardReview(99, "blocked"), "#99 blocked, not by CI (review threads?)"),
+            (BoardReview(100, "ci", merge_stopped="timeout"), "#100 merge timed out, say merge #100"),
+            (BoardReview(101, "ready", merge_stopped="foreign-head"), "#101 new commits pushed, say merge #101"),
+            (BoardReview(102, "behind", merge_stopped="update-failed"), "#102 branch update failed"),
+            (BoardReview(103, "behind", merge_stopped="cannot-update"), "#103 out of date, can't update"),
+            # The current status explains more than an older stop reason.
+            (BoardReview(104, "blocked", merge_stopped="timeout"), "#104 blocked, not by CI (review threads?)"),
+            (BoardReview(105, "ready", merge_stopped="ci-failed"), "#105 ready, say merge #105"),
+            # Draft and conflicts never clear on their own, even while CI runs.
+            (BoardReview(106, "conflicts", settled=False), "#106 merge conflict"),
+            (BoardReview(107, "draft", settled=False), "#107 draft"),
+            # Other repositories are never auto-merged: the human decides.
+            (BoardReview(12, "ready", repository="our-ark/genesis"), "genesis#12 ready, your call"),
+            (BoardReview(13, "failed", repository="our-ark/genesis"), "genesis#13 CI red"),
+            (BoardReview(14, "ci", repository="our-ark/genesis", merge_stopped="timeout"), "genesis#14 merge timed out"),
         )
 
-        text = render_task_board(
+        for review, item in cases:
+            with self.subTest(item=item):
+                text = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=(review,)).text
+                self.assertEqual(self._needs_you_line(text), f"Needs you: {item}")
+                self.assertTrue(text.endswith(f"\n\nNeeds you: {item}\n\nUpdated 14:05"))
+
+    def test_in_progress_reviews_never_appear_under_needs_you(self) -> None:
+        in_progress = (
+            BoardReview(90, "ci"),  # CI running
+            BoardReview(91, "ci", settled=False),  # CI watch waiting for CI
+            BoardReview(92, "failed", settled=False, fix_attempts=1),  # CI fix queued or running
+            BoardReview(93, "failed", settled=False),  # re-running failed jobs
+            BoardReview(94, "ready", settled=False),  # CI watch about to report green
+            BoardReview(95, "behind", settled=False, merge_stopped="timeout"),
+            BoardReview(96, "blocked", settled=False),
+            BoardReview(97, "", stop_reason="green"),  # not classified yet
+            BoardReview(12, "ci", repository="our-ark/genesis"),
+        )
+
+        rendered = render_task_board(
             _status(),
             updated_at=UPDATED_AT,
-            merging=("#91 (waiting for CI)",),
-            open_reviews=reviews,
-            backlog=(_backlog_item(8, "Later work"),),
-        ).text
-
-        line = "Open PRs: #96 ❌ CI failed · #97 ❌ CI failed · #99 ⚠️ blocked · #98 ✅ ready · #101 ⏳ CI"
-        self.assertIn(
-            f"Merging:\n- #91 (waiting for CI)\n\n{line}\nUp next: 1 in backlog",
-            text,
+            merging=("#89 (waiting for CI)",),
+            open_reviews=(*in_progress, BoardReview(98, "ready")),
         )
-        self.assertEqual([row for row in text.splitlines() if row.startswith("Open PRs")], [line])
-        self.assertTrue(text.endswith("\n\nUpdated 14:05"))
 
-    def test_open_prs_line_shows_four_and_counts_the_rest(self) -> None:
+        self.assertEqual(self._needs_you_line(rendered.text), "Needs you: #98 ready, say merge #98")
+        for number in (90, 91, 92, 93, 94, 95, 96, 97, 12):
+            self.assertNotIn(f"#{number} ", rendered.text)
+        self.assertIn("Merging:\n- #89 (waiting for CI)", rendered.text)
+        self.assertNotIn("in progress", rendered.text)
+
+    def test_board_has_no_needs_you_line_when_nothing_needs_the_human(self) -> None:
+        without = render_task_board(_status(), updated_at=UPDATED_AT)
+        for reviews in ((), (BoardReview(96, "ci"), BoardReview(97, "failed", settled=False))):
+            with self.subTest(reviews=reviews):
+                rendered = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=reviews)
+
+                self.assertNotIn("Needs you", rendered.text)
+                self.assertNotIn("Open PRs", rendered.text)
+                self.assertEqual(rendered.text, without.text)
+                self.assertEqual(rendered.digest, without.digest)
+
+    def test_needs_you_line_order_is_stable(self) -> None:
+        reviews = (
+            BoardReview(101, "draft"),
+            BoardReview(7, "ready", repository="our-ark/genesis"),
+            BoardReview(98, "ready"),
+            BoardReview(3, "failed", repository="our-ark/atlas"),
+            BoardReview(99, "conflicts"),
+            BoardReview(98, "ready"),  # the same review twice counts once
+        )
+
+        first = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=reviews)
+        shuffled = render_task_board(
+            _status(), updated_at=UPDATED_AT, open_reviews=tuple(reversed(reviews))
+        )
+
+        line = (
+            "Needs you: #98 ready, say merge #98 · #99 merge conflict · #101 draft · "
+            "atlas#3 CI red · genesis#7 ready, your call"
+        )
+        self.assertEqual(self._needs_you_line(first.text), line)
+        self.assertEqual(first.text, shuffled.text)
+        self.assertEqual(first.digest, shuffled.digest)
+        # A review keeps its place when its reason changes.
+        changed = render_task_board(
+            _status(),
+            updated_at=UPDATED_AT,
+            open_reviews=(
+                BoardReview(98, "conflicts"),
+                *(review for review in reviews if review.number != 98),
+            ),
+        )
+        self.assertTrue(
+            self._needs_you_line(changed.text).startswith(
+                "Needs you: #98 merge conflict · #99 merge conflict · "
+            )
+        )
+
+    def test_needs_you_line_shows_four_and_counts_the_rest(self) -> None:
         reviews = _reviews(*((number, "ready") for number in range(90, 97)))
 
         text = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=reviews).text
 
-        self.assertIn(
-            "Open PRs: #90 ✅ ready · #91 ✅ ready · #92 ✅ ready · #93 ✅ ready · +3 more",
-            text,
+        self.assertEqual(
+            self._needs_you_line(text),
+            "Needs you: #90 ready, say merge #90 · #91 ready, say merge #91 · "
+            "#92 ready, say merge #92 · #93 ready, say merge #93 · +3 more",
         )
         self.assertNotIn("#94", text)
 
         five = render_task_board(
             _status(), updated_at=UPDATED_AT, open_reviews=reviews[:5]
         ).text
-        self.assertIn("#94 ✅ ready", five)
+        self.assertIn("#94 ready, say merge #94", five)
         self.assertNotIn("more", five)
 
-    def test_board_has_no_open_prs_line_when_there_are_none(self) -> None:
-        empty = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=())
-        without = render_task_board(_status(), updated_at=UPDATED_AT)
+    def test_needs_you_line_falls_back_from_fullest_to_shortest(self) -> None:
+        status = _status(running=_job(7, "Implement the board", status="running"))
+        reviews = _reviews(*((number, "ready") for number in range(90, 97)))
+        bare = render_task_board(status, updated_at=UPDATED_AT).text
+        forms = (
+            "Needs you: #90 ready, say merge #90 · #91 ready, say merge #91 · "
+            "#92 ready, say merge #92 · #93 ready, say merge #93 · +3 more",
+            "Needs you: #90 ready · #91 ready · #92 ready · #93 ready · +3 more",
+            "Needs you: #90 ready · #91 ready · +5 more",
+            "Needs you: 7 PRs",
+        )
 
-        self.assertNotIn("Open PRs", empty.text)
-        self.assertEqual(empty.text, without.text)
-        self.assertEqual(empty.digest, without.digest)
+        for form in forms:
+            with self.subTest(form=form):
+                text = render_task_board(
+                    status,
+                    updated_at=UPDATED_AT,
+                    open_reviews=reviews,
+                    max_chars=len(bare) + 2 + len(form),
+                ).text
+                self.assertEqual(self._needs_you_line(text), form)
+                self.assertIn("- #7 ", text)
+        tight = render_task_board(
+            status, updated_at=UPDATED_AT, open_reviews=reviews, max_chars=len(bare) + 2
+        ).text
+        self.assertIsNone(self._needs_you_line(tight))
+        self.assertEqual(tight, bare)
+        single = render_task_board(
+            _status(), updated_at=UPDATED_AT, open_reviews=_reviews((90, "ready"))
+        ).text
+        bare_single = render_task_board(_status(), updated_at=UPDATED_AT).text
+        counted = render_task_board(
+            _status(),
+            updated_at=UPDATED_AT,
+            open_reviews=_reviews((90, "ready")),
+            max_chars=len(bare_single) + 2 + len("Needs you: 1 PR"),
+        ).text
+        self.assertIn("Needs you: #90 ready, say merge #90", single)
+        self.assertEqual(self._needs_you_line(counted), "Needs you: 1 PR")
 
-    def test_open_prs_digest_changes_only_with_the_set_or_a_marker(self) -> None:
-        reviews = _reviews((96, "ci"), (97, "ready"))
+    def test_needs_you_digest_changes_only_with_what_needs_the_human(self) -> None:
+        in_progress = (BoardReview(96, "failed", settled=False, fix_attempts=1), BoardReview(97, "ready"))
 
-        first = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=reviews)
-        same = render_task_board(
+        first = render_task_board(_status(), updated_at=UPDATED_AT, open_reviews=in_progress)
+        later = render_task_board(
             _status(),
             updated_at=datetime(2026, 11, 24, 18, 30),
-            open_reviews=tuple(reversed(reviews)),
+            open_reviews=tuple(reversed(in_progress)),
         )
-        status_changed = render_task_board(
-            _status(), updated_at=UPDATED_AT, open_reviews=_reviews((96, "ready"), (97, "ready"))
+        # Progress that still needs nobody (CI re-running instead of a fix
+        # task, a settled review whose CI restarted) leaves the board alone.
+        still_progressing = render_task_board(
+            _status(),
+            updated_at=UPDATED_AT,
+            open_reviews=(BoardReview(96, "ci", settled=False), BoardReview(97, "ready"), BoardReview(98, "ci")),
         )
-        set_changed = render_task_board(
-            _status(), updated_at=UPDATED_AT, open_reviews=reviews[:1]
+        # The fix attempts ran out: #96 moves from in progress to Needs you.
+        needs_you = render_task_board(
+            _status(),
+            updated_at=UPDATED_AT,
+            open_reviews=(
+                BoardReview(96, "failed", stop_reason="exhausted", fix_attempts=1),
+                BoardReview(97, "ready"),
+            ),
+        )
+        reason_changed = render_task_board(
+            _status(),
+            updated_at=UPDATED_AT,
+            open_reviews=(BoardReview(96, "conflicts"), BoardReview(97, "ready")),
         )
 
-        self.assertEqual(first.digest, same.digest)
-        self.assertEqual(len({first.digest, status_changed.digest, set_changed.digest}), 3)
-        line = next(row for row in first.text.splitlines() if row.startswith("Open PRs"))
-        self.assertNotRegex(line, r"\d{1,2}:\d{2}|\bmin\b|ago|elapsed")
+        self.assertEqual(first.digest, later.digest)
+        self.assertEqual(first.digest, still_progressing.digest)
+        self.assertEqual(
+            len({first.digest, needs_you.digest, reason_changed.digest}), 3
+        )
+        self.assertEqual(
+            self._needs_you_line(needs_you.text),
+            "Needs you: #96 CI red, fixes used up · #97 ready, say merge #97",
+        )
+        self.assertNotRegex(self._needs_you_line(needs_you.text), r"\d{1,2}:\d{2}|\bmin\b|ago|elapsed")
 
-    def test_open_prs_line_gives_way_before_any_task_item(self) -> None:
+    def test_needs_you_line_gives_way_before_any_task_item(self) -> None:
         status = _status(
             running=_job(7, "Implement the board " * 3, status="running"),
             pending=tuple(_job(index, f"Queued request {index} " * 3) for index in range(8, 12)),
@@ -376,7 +525,7 @@ class TaskBoardRenderTests(unittest.TestCase):
         roomy = render_task_board(
             status, updated_at=UPDATED_AT, open_reviews=reviews, max_chars=len(bare) + 20
         ).text
-        self.assertIn("Open PRs: 9", roomy)
+        self.assertIn("Needs you: 9 PRs", roomy)
 
     def test_board_has_no_backlog_line_when_backlog_is_empty(self) -> None:
         with_empty = render_task_board(_status(), updated_at=UPDATED_AT, backlog=())
@@ -654,7 +803,7 @@ class TaskBoardQuotaRenderTests(unittest.TestCase):
             ["Running:", "Queued:", "Paused:", "Merging:"],
         )
 
-    def test_open_prs_then_backlog_then_quota_share_the_trailing_block(self) -> None:
+    def test_needs_you_then_backlog_then_quota_share_the_trailing_block(self) -> None:
         quota = render_quota_line("claude", _quota(), now=QUOTA_NOW)
         status = _status(running=_job(7, "Implement the board", status="running"))
         backlog = (_backlog_item(3, "Only item"),)
@@ -669,12 +818,12 @@ class TaskBoardQuotaRenderTests(unittest.TestCase):
 
         self.assertTrue(
             text.endswith(
-                "\n\nOpen PRs: #97 ❌ CI failed · #96 ✅ ready\n"
+                "\n\nNeeds you: #96 ready, say merge #96 · #97 CI red\n"
                 "Up next: 1 in backlog (#3 [p1] Only item)\n"
                 f"{quota}\n\nUpdated 14:05"
             )
         )
-        # Tight boards shed the quota line before the open-review line, and
+        # Tight boards shed the quota line before the "Needs you" line, and
         # both before any task item.
         bare = render_task_board(status, updated_at=UPDATED_AT, backlog=backlog).text
         tight = render_task_board(
@@ -683,10 +832,10 @@ class TaskBoardQuotaRenderTests(unittest.TestCase):
             open_reviews=reviews,
             backlog=backlog,
             quota_line=quota,
-            max_chars=len(bare) + len("\nOpen PRs: 2") + 1,
+            max_chars=len(bare) + len("\nNeeds you: 2 PRs") + 1,
         ).text
         self.assertNotIn("Quota", tight)
-        self.assertIn("Open PRs: ", tight)
+        self.assertIn("Needs you: ", tight)
         self.assertIn("- #7 ", tight)
 
     def test_quota_line_without_backlog_follows_paused(self) -> None:
@@ -774,6 +923,11 @@ class TaskBoardCommandTests(unittest.TestCase):
         self.assertIn("/board off", usage)
         self.assertIn("/board - post a task board", usage)
         self.assertIn("/board [off|repost]", help_message())
+        self.assertIn('"Needs you:" line with only the PRs that cannot progress', usage)
+        self.assertIn('"#N ready, say merge #N"', usage)
+        self.assertIn("with the PRs that need you", help_message())
+        self.assertIn("/pr lists every open PR", usage)
+        self.assertNotIn("Open PRs", usage)
 
     def test_board_is_off_by_default(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1014,14 +1168,16 @@ class TaskBoardRefreshTests(unittest.TestCase):
         )
         self.assertEqual(self.chat.edits, [])
 
-    def test_open_prs_line_reads_watched_reviews_and_skips_merging_ones(self) -> None:
+    def test_needs_you_line_reads_watched_reviews_and_skips_merging_ones(self) -> None:
         save_ci_watches(
             (
                 _watch(96, "ready"),
                 _watch(97, "failed"),
                 _watch(98, "ci"),
-                _watch(99, "ready", authoritative=False),
+                _watch(99, "ready", authoritative=False, repository="our-ark/genesis"),
                 _watch(100, "ready", authoritative=None),
+                _watch(101, "failed", settled=False),
+                _watch(102, "ci"),
             ),
             self.root,
         )
@@ -1030,17 +1186,27 @@ class TaskBoardRefreshTests(unittest.TestCase):
         text = self.app._render_task_board().text
 
         self.assertIn("Merging:\n- #98 (waiting for CI)", text)
-        self.assertIn("Open PRs: #97 ❌ CI failed · #96 ✅ ready\n", text + "\n")
+        self.assertIn(
+            "Needs you: #96 ready, say merge #96 · #97 CI red · genesis#99 ready, your call\n",
+            text + "\n",
+        )
         self.assertEqual(text.count("#98"), 1)
-        self.assertNotIn("#99", text)
-        self.assertNotIn("#100", text)
+        for number in (100, 101, 102):
+            self.assertNotIn(f"#{number}", text)
+        self.assertNotIn("Open PRs", text)
 
-    def test_open_prs_line_edits_the_board_only_when_it_changes(self) -> None:
-        save_ci_watches((_watch(96, "ci"),), self.root)
+    def test_needs_you_line_edits_the_board_only_when_it_changes(self) -> None:
+        save_ci_watches((_watch(96, "ci", settled=False),), self.root)
         self.app._task_board_command("")
-        self.assertIn("Open PRs: #96 ⏳ CI", self.chat.sent[0][1])
+        self.assertNotIn("Needs you", self.chat.sent[0][1])
 
-        for _ in range(3):
+        # CI progress that still needs nobody never edits the board.
+        for watches in (
+            (_watch(96, "failed", settled=False),),
+            (_watch(96, "ci", settled=False),),
+            (_watch(96, "ci"),),
+        ):
+            save_ci_watches(watches, self.root)
             self.app._refresh_task_board()
         self.assertEqual(self.chat.edits, [])
 
@@ -1052,8 +1218,8 @@ class TaskBoardRefreshTests(unittest.TestCase):
 
         texts = [edit[2] for edit in self.chat.edits]
         self.assertEqual(len(texts), 2)
-        self.assertIn("Open PRs: #96 ✅ ready", texts[0])
-        self.assertNotIn("Open PRs", texts[1])
+        self.assertIn("Needs you: #96 ready, say merge #96", texts[0])
+        self.assertNotIn("Needs you", texts[1])
 
     def test_board_refresh_never_calls_the_forge(self) -> None:
         save_ci_watches((_watch(96, "ready"), _watch(97, "failed")), self.root)
@@ -1061,13 +1227,13 @@ class TaskBoardRefreshTests(unittest.TestCase):
         self.app._task_board_command("")
         forge = MagicMock()
         self.app.review = forge
-        save_ci_watches((_watch(96, "ci"), _watch(97, "failed")), self.root)
+        save_ci_watches((_watch(96, "conflicts"), _watch(97, "failed")), self.root)
 
         self.app._refresh_task_board()
 
         self.assertEqual(forge.mock_calls, [])
         self.assertEqual(len(self.chat.edits), 1)
-        self.assertIn("Open PRs: #97 ❌ CI failed · #96 ⏳ CI", self.chat.edits[0][2])
+        self.assertIn("Needs you: #96 merge conflict · #97 CI red", self.chat.edits[0][2])
 
     def test_run_once_refreshes_the_board(self) -> None:
         with patch.object(self.app, "_refresh_task_board") as refresh:

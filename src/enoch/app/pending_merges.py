@@ -27,10 +27,12 @@ timeout is paused while a fix task is queued or running, up to an overall cap.
 
 The same controller watches CI on reviews that Enoch's tasks publish but nobody
 asked to merge: it reports green CI once, and repairs red CI the same way, but
-never merges them. Once that CI watch settles, a review on Enoch's own
-(authoritative) repository stays tracked until it is merged or closed: the
-watcher keeps a cached board status for it (ready, CI, failed, or blocked) that
-the task board reads without calling the forge.
+never merges them. Once that CI watch settles, the review stays tracked until
+it is merged or closed: the watcher keeps a cached board status for it (ready,
+CI, out of date, failed, blocked, conflicts, or draft), why its CI watch
+settled, and why its last pending merge stopped. The task board reads that
+cache, without calling the forge, to list the reviews that need the human. A
+pending merge that stops on a review nothing watches starts tracking it too.
 
 Land before next: a pending merge of a review an Enoch task published records
 that task (``PendingMerge.task_id``) and holds the task queue (``holding``)
@@ -99,13 +101,35 @@ CI_WATCH_TIMEOUT = timedelta(hours=6)
 TRACKED_REVIEW_CHECK_INTERVAL_SECONDS = 180.0
 TRACKED_REVIEW_TIMEOUT = timedelta(days=14)
 # Open reviews listed once to learn which watched reviews are on Enoch's own
-# (authoritative) repository; only those appear on the board.
+# (authoritative) repository; the board labels the others with their
+# repository.
 OPEN_REVIEW_LIST_LIMIT = 50
-# Cached board status of a watched review; the task board maps it to a marker.
+# Cached board status of a watched review; the task board turns it into a
+# "Needs you" reason, or leaves the review out while it progresses on its own.
 BOARD_READY = "ready"  # all checks green and the head contains the base tip
-BOARD_CI = "ci"  # CI running, or behind / updating from its base
+BOARD_CI = "ci"  # CI running (or not reported yet) on the current head
+BOARD_BEHIND = "behind"  # behind its base, or red CI on a head without the base tip
 BOARD_FAILED = "failed"  # CI failed on a head that contains the base tip
-BOARD_BLOCKED = "blocked"  # conflicts, draft, or blocked for a non-CI reason
+BOARD_BLOCKED = "blocked"  # green but blocked for a non-CI reason (e.g. review threads)
+BOARD_CONFLICTS = "conflicts"  # merge conflicts with its base
+BOARD_DRAFT = "draft"  # marked as a draft
+BOARD_STATUSES = frozenset(
+    {BOARD_READY, BOARD_CI, BOARD_BEHIND, BOARD_FAILED, BOARD_BLOCKED, BOARD_CONFLICTS, BOARD_DRAFT}
+)
+# A pending merge that stops for this reason leaves nothing to track.
+_MERGE_GONE_REASONS = frozenset({"closed"})
+# What a stopped pending merge already established about the review, so a
+# newly tracked review shows on the board before its first tracked check
+# (other reasons leave the status to that check).
+_MERGE_STOP_BOARD_STATUS = {
+    "ci-failed": BOARD_FAILED,
+    "fix-attempts-exhausted": BOARD_FAILED,
+    "main-failure": BOARD_FAILED,
+    "conflicts": BOARD_CONFLICTS,
+    "draft": BOARD_DRAFT,
+    "cannot-update": BOARD_BEHIND,
+    "update-failed": BOARD_BEHIND,
+}
 # Automatic fix tasks per pending merge, counted across head changes.
 MAX_MERGE_FIX_ATTEMPTS = 2
 # Branch updates that may fail in a row (one per watcher cycle) before the
@@ -202,6 +226,12 @@ class WatchedReview:
     # Whether the review is on Enoch's authoritative repository; None until
     # the watcher has checked.
     authoritative: bool | None = None
+    # Why the CI watch settled ("green", "exhausted", "main-failure", ...);
+    # "" while it is still watching.
+    stop_reason: str = ""
+    # Why the last pending merge of this review stopped ("timeout",
+    # "foreign-head", "update-failed", ...); cleared by a new merge request.
+    merge_stopped: str = ""
 
     @property
     def key(self) -> str:
@@ -217,10 +247,22 @@ class WatchedReview:
 
 @dataclass(frozen=True)
 class BoardReview:
-    """One open review for the task board's ``Open PRs`` line."""
+    """One open review Enoch watches, as cached for the task board.
+
+    The board decides from these fields alone whether the review needs the
+    human (``Needs you``) or is still progressing on its own.
+    """
 
     number: int
     status: str
+    # owner/name for a review on another repository; "" on Enoch's own.
+    repository: str = ""
+    # True once its CI watch settled: no re-run, fix task or notice follows.
+    settled: bool = True
+    stop_reason: str = ""
+    merge_stopped: str = ""
+    # Automatic CI fix tasks its CI watch already queued.
+    fix_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -242,6 +284,8 @@ class _Outcome:
     notice: str = ""
     notice_suffix: str = ""
     events: list[tuple[str, str, dict[str, object]]] = field(default_factory=list)
+    # Why a pending merge stopped or a CI watch settled (entry is None).
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -482,7 +526,8 @@ class PendingMergeController:
         for name, status, details in outcome.events:
             self._record_event(name, status=status, details=details)
         if outcome.entry is None:
-            self._remove(entry)
+            if self._remove(entry):
+                self._note_merge_stopped(entry, outcome.reason)
             return MergePlan("reply", outcome.notice)
         self._store(outcome.entry, replace_requested_at=entry.requested_at)
         if outcome.notice:
@@ -602,11 +647,13 @@ class PendingMergeController:
         )
 
     def board_reviews(self) -> tuple[BoardReview, ...]:
-        """Open reviews Enoch watches on its own repository, from cached state.
+        """Open reviews Enoch watches, from cached state.
 
-        Reads only the watcher's state file and never calls the forge. Reviews
-        with a pending merge are left out; the board shows them on its
-        ``Merging`` line.
+        Reads only the watcher's state files and never calls the forge.
+        Reviews with a pending merge are left out; the board shows them in its
+        ``Merging`` section. Reviews on other repositories carry their
+        repository; reviews not classified yet wait for the next check.
+        Ordered by repository (Enoch's own first), then number.
         """
 
         try:
@@ -614,12 +661,22 @@ class PendingMergeController:
             watches = self.watches()
         except Exception:  # noqa: BLE001 - the board must still render
             return ()
-        reviews: dict[int, BoardReview] = {}
+        reviews: dict[str, BoardReview] = {}
         for watch in watches:
-            if watch.authoritative is not True or not watch.number or watch.key in merging:
+            if watch.authoritative is None or not watch.number or watch.key in merging:
                 continue
-            reviews[watch.number] = BoardReview(watch.number, watch.board_status or BOARD_CI)
-        return tuple(reviews[number] for number in sorted(reviews))
+            reviews[watch.key] = BoardReview(
+                watch.number,
+                watch.board_status or BOARD_CI,
+                repository="" if watch.authoritative else watch.repository,
+                settled=watch.settled,
+                stop_reason=watch.stop_reason,
+                merge_stopped=watch.merge_stopped,
+                fix_attempts=len(watch.repair.attempts),
+            )
+        return tuple(
+            sorted(reviews.values(), key=lambda review: (review.repository.casefold(), review.number))
+        )
 
     def watch_review(self, chat_id: ConversationId, url: str, task_id: int) -> bool:
         """Watch CI on a review task ``task_id`` published; False when already watched."""
@@ -657,6 +714,128 @@ class PendingMergeController:
             self._tracked_checks.pop(entry.key, None)
         self._record_event("ci_watch_started", details=_watch_details(entry))
         return True
+
+    def track_review(self, chat_id: ConversationId | None, url: str, task_id: int = 0) -> bool:
+        """Track an open review for the board only, with no CI notices or repairs.
+
+        For a review nothing will merge (for example a library re-pin while
+        PR auto-merge is off). False when it is already watched or cannot be
+        tracked.
+        """
+
+        url = url.strip()
+        repository, number = _parse_review_url(url)
+        conversation = normalize_conversation_id(chat_id)
+        if not number or conversation is None or not self.supported():
+            return False
+        entry = WatchedReview(
+            number=number,
+            url=url,
+            repository=repository,
+            review_id=url,
+            chat_id=conversation,
+            task_id=max(0, int(task_id or 0)),
+            started_at=_format_time(self._now()),
+            settled=True,
+        )
+        with self._lock:
+            watches = load_ci_watches(self.root)
+            if any(item.key == entry.key for item in watches):
+                return False
+            save_ci_watches((*watches, entry), self.root)
+            self._tracked_checks.pop(entry.key, None)
+        self._record_event("ci_watch_tracked", details=_watch_details(entry))
+        return True
+
+    def forget_review(self, url: str) -> bool:
+        """Stop tracking a review Enoch just landed, so the board drops it at once.
+
+        Without this, a review landed directly by ``/pr merge`` or the PR
+        auto-merge policy would still read as ready until its next tracked
+        check. Never raises.
+        """
+
+        url = url.strip()
+        if not url:
+            return False
+        repository, number = _parse_review_url(url)
+        key = _review_key(repository, number, url)
+        try:
+            with self._lock:
+                watches = load_ci_watches(self.root)
+                removed = [item for item in watches if item.key == key]
+                if not removed:
+                    return False
+                save_ci_watches(tuple(item for item in watches if item.key != key), self.root)
+                self._tracked_checks.pop(key, None)
+        except Exception as error:  # noqa: BLE001 - the merge already happened
+            self._report_error("ci_watch_forget_failed", error)
+            return False
+        for watch in removed:
+            self._record_event("ci_watch_stopped", details=_watch_details(watch, reason="landed"))
+        return True
+
+    def _note_merge_stopped(self, entry: PendingMerge, reason: str) -> None:
+        """Remember why ``entry``'s pending merge stopped, for the board.
+
+        The review's watch records the reason; a review nothing watches is
+        tracked from now on (settled: no CI notices or repairs), so the board
+        can say it needs the human. The merge check just read the review, so
+        its first tracked check waits one interval, and its board status
+        starts from what the stop reason established. Never raises.
+        """
+
+        if not reason or reason in _MERGE_GONE_REASONS:
+            return
+        try:
+            with self._lock:
+                watches = load_ci_watches(self.root)
+                current = next((item for item in watches if item.key == entry.key), None)
+                if current is not None:
+                    if current.merge_stopped != reason:
+                        updated = replace(current, merge_stopped=reason)
+                        save_ci_watches(
+                            tuple(updated if item.key == entry.key else item for item in watches),
+                            self.root,
+                        )
+                    return
+                repository, number = _parse_review_url(entry.url)
+                number = entry.number or number
+                if not number:
+                    return
+                tracked = WatchedReview(
+                    number=number,
+                    url=entry.url,
+                    repository=entry.repository or repository,
+                    review_id=entry.review_id,
+                    chat_id=entry.chat_id,
+                    task_id=entry.task_id,
+                    started_at=_format_time(self._now()),
+                    settled=True,
+                    board_status=_MERGE_STOP_BOARD_STATUS.get(reason, ""),
+                    merge_stopped=reason,
+                )
+                save_ci_watches((*watches, tracked), self.root)
+                self._tracked_checks[tracked.key] = self._monotonic()
+        except StaleDaemonEpoch:
+            raise
+        except Exception as error:  # noqa: BLE001 - the merge already stopped
+            self._report_error("pending_merge_stop_note_failed", error, entry)
+
+    def _clear_merge_stopped(self, key: str) -> None:
+        """Forget a stopped merge's reason once the review is asked to merge again."""
+
+        with self._lock:
+            watches = load_ci_watches(self.root)
+            if not any(item.key == key and item.merge_stopped for item in watches):
+                return
+            save_ci_watches(
+                tuple(
+                    replace(item, merge_stopped="") if item.key == key else item
+                    for item in watches
+                ),
+                self.root,
+            )
 
     # Watcher -----------------------------------------------------------
 
@@ -696,6 +875,7 @@ class PendingMergeController:
         if outcome.entry is None:
             if not self._remove(entry):
                 return  # refreshed or cancelled meanwhile
+            self._note_merge_stopped(entry, outcome.reason)
         elif outcome.entry != entry and not self._store(
             outcome.entry, replace_requested_at=entry.requested_at
         ):
@@ -1136,6 +1316,7 @@ class PendingMergeController:
             f"Task #{attempt.task_id} opened {fix} to fix it there.",
             "main-failure",
             [("ci_watch_stopped", "ok", _watch_details(entry, reason="main-failure"))],
+            reason="main-failure",
         )
 
     # Watched reviews (published by tasks, not requested to merge) -----------
@@ -1179,8 +1360,6 @@ class PendingMergeController:
         started = _parse_time(watch.started_at)
         if watch.settled:
             self._tracked_checks[watch.key] = self._monotonic()
-            if watch.authoritative is False:
-                return _stop_watch(watch, "other-repository")
             if started is None or self._now() - started >= self.tracked_timeout:
                 return _stop_watch(watch, "tracking-timeout")
             checks = self._checks(watch.identity())
@@ -1192,10 +1371,11 @@ class PendingMergeController:
             checks = self._checks(watch.identity())
             outcome = self._advance_watch(watch, current, checks)
         if outcome.entry is None:
-            if watch.authoritative is False:
-                return outcome  # not on the board, so nothing left to track
-            # The CI watch is done; keep tracking the open review for the board.
-            outcome.entry = replace(watch, settled=True, waiting_for="")
+            # The CI watch is done; keep tracking the open review for the
+            # board (on any repository) until it is merged or closed.
+            outcome.entry = replace(
+                watch, settled=True, waiting_for="", stop_reason=outcome.reason
+            )
             self._tracked_checks[watch.key] = self._monotonic()
         outcome.entry = self._with_board_status(outcome.entry, current, checks)
         return outcome
@@ -1225,6 +1405,7 @@ class PendingMergeController:
                 f"✅ PR #{number} CI passed. Ready to merge.",
                 "green",
                 [("ci_watch_stopped", "ok", _watch_details(watch, reason="green", head=head))],
+                reason="green",
             )
         if not self._can_repair():
             return _Outcome(
@@ -1232,6 +1413,7 @@ class PendingMergeController:
                 f"❌ PR #{number} CI failed ({names}).",
                 "red",
                 [("ci_watch_stopped", "ok", _watch_details(watch, reason="red", head=head))],
+                reason="red",
             )
         if (
             current.draft
@@ -1244,6 +1426,7 @@ class PendingMergeController:
                 f"❌ PR #{number} CI failed ({names}). Not fixing it automatically: {reason}.",
                 "red-unfixable",
                 [("ci_watch_stopped", "ok", _watch_details(watch, reason="unfixable", head=head))],
+                reason="unfixable",
             )
         step = self._repair_step(
             identity=watch.identity(),
@@ -1272,6 +1455,7 @@ class PendingMergeController:
                 f"❌ PR #{number} CI still fails ({names}){detail}.",
                 "exhausted",
                 [("ci_watch_stopped", "ok", _watch_details(watch, reason="exhausted", head=head))],
+                reason="exhausted",
             )
         return _Outcome(
             replace(watch, waiting_for=f"fixing CI (task #{step.task_id})"),
@@ -1305,17 +1489,20 @@ class PendingMergeController:
 
         Ready needs green checks on the current head and a forge merge state
         that would land (so the head contains the base tip). A review behind
-        its base counts as CI (updating), and so does red CI on a head that
-        does not contain the base tip yet: right after the base moves the
-        forge can briefly report the old head's failures.
+        its base is out of date, and so is red CI on a head that does not
+        contain the base tip yet: right after the base moves the forge can
+        briefly report the old head's failures. Only a merge request updates
+        such a review. A draft, then conflicts, outrank everything else.
         """
 
         merge_state = _signal(current, "merge-state")
         mergeable = _signal(current, "mergeable")
-        if current.draft or mergeable == "conflicting" or merge_state == "dirty":
-            return BOARD_BLOCKED
+        if current.draft:
+            return BOARD_DRAFT
+        if mergeable == "conflicting" or merge_state == "dirty":
+            return BOARD_CONFLICTS
         if merge_state == "behind":
-            return BOARD_CI
+            return BOARD_BEHIND
         head = _head(current)
         if checks.revision != head or checks.pending:
             return BOARD_CI
@@ -1326,7 +1513,7 @@ class PendingMergeController:
                 contains = self.head_contains_base(watch.identity(), head, _base_branch(current))
             except _FORGE_ERRORS:
                 return watch.board_status or BOARD_CI
-            return BOARD_CI if contains is False else BOARD_FAILED
+            return BOARD_BEHIND if contains is False else BOARD_FAILED
         if merge_state in READY_MERGE_STATES and mergeable == "mergeable":
             return BOARD_READY
         if merge_state == "blocked":
@@ -1335,7 +1522,10 @@ class PendingMergeController:
         return watch.board_status or BOARD_CI
 
     def _classify_watches(self) -> None:
-        """Learn once which watched reviews are on Enoch's authoritative repository."""
+        """Learn once which watched reviews are on Enoch's authoritative repository.
+
+        The board labels the others with their repository.
+        """
 
         if all(watch.authoritative is not None for watch in self.watches()):
             return
@@ -1549,6 +1739,8 @@ class PendingMergeController:
                 (*(item for item in entries if item.key != entry.key), entry),
                 self.root,
             )
+            # A new request supersedes why an earlier merge of it stopped.
+            self._clear_merge_stopped(entry.key)
         self._record_event(
             "pending_merge_refreshed" if refreshed else "pending_merge_requested",
             details=_details(entry, head=head),
@@ -1574,10 +1766,19 @@ class PendingMergeController:
     def _store_watch(self, watch: WatchedReview, started_at: str) -> bool:
         with self._lock:
             watches = load_ci_watches(self.root)
-            if not any(
-                item.key == watch.key and item.started_at == started_at for item in watches
-            ):
+            stored = next(
+                (
+                    item
+                    for item in watches
+                    if item.key == watch.key and item.started_at == started_at
+                ),
+                None,
+            )
+            if stored is None:
                 return False
+            # Only the merge path writes merge_stopped, possibly meanwhile
+            # from another thread; the watch check never changes it.
+            watch = replace(watch, merge_stopped=stored.merge_stopped)
             save_ci_watches(
                 tuple(watch if item.key == watch.key else item for item in watches),
                 self.root,
@@ -1635,6 +1836,7 @@ def _done(entry: PendingMerge, notice: str, reason: str, **extra: object) -> _Ou
         notice,
         reason,
         [("pending_merge_stopped", "ok", _details(entry, reason=reason, **extra))],
+        reason=reason,
     )
 
 
@@ -1703,7 +1905,11 @@ def _span(limit: timedelta) -> str:
 
 
 def _stop_watch(watch: WatchedReview, reason: str) -> _Outcome:
-    return _Outcome(None, events=[("ci_watch_stopped", "ok", _watch_details(watch, reason=reason))])
+    return _Outcome(
+        None,
+        events=[("ci_watch_stopped", "ok", _watch_details(watch, reason=reason))],
+        reason=reason,
+    )
 
 
 def _watch_details(watch: WatchedReview, **extra: object) -> dict[str, object]:
@@ -1915,6 +2121,8 @@ def _watch_to_json(entry: WatchedReview) -> dict[str, object]:
         "settled": entry.settled,
         "board_status": entry.board_status,
         "authoritative": entry.authoritative,
+        "stop_reason": entry.stop_reason,
+        "merge_stopped": entry.merge_stopped,
     }
 
 
@@ -1946,9 +2154,11 @@ def _watch_from_json(item: object) -> WatchedReview | None:
         authoritative=(
             item["authoritative"] if isinstance(item.get("authoritative"), bool) else None
         ),
+        stop_reason=str(item.get("stop_reason") or "").strip(),
+        merge_stopped=str(item.get("merge_stopped") or "").strip(),
     )
 
 
 def _board_status_from_json(value: object) -> str:
     status = str(value or "").strip()
-    return status if status in {BOARD_READY, BOARD_CI, BOARD_FAILED, BOARD_BLOCKED} else ""
+    return status if status in BOARD_STATUSES else ""

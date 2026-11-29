@@ -1,11 +1,12 @@
 """Opt-in task board: one chat message that is edited as task status changes.
 
 This module is provider-agnostic. It renders the board text from the same task
-queue snapshot that backs ``/queue``, plus one-line summaries of the open
-reviews Enoch watches and of the pending backlog and a one-line account quota
-summary, and persists which chat message is the board. Sending, editing, and
-pinning stay in the application shell so they go through the durable
-notification journal and the daemon effect fence.
+queue snapshot that backs ``/queue``, plus a ``Needs you`` line with the
+watched reviews that cannot progress without the human, a one-line summary of
+the pending backlog and a one-line account quota summary, and persists which
+chat message is the board. Sending, editing, and pinning stay in the
+application shell so they go through the durable notification journal and the
+daemon effect fence.
 
 The state also counts the chat messages that appeared after the board message
 (inbound and outbound, never edits) so the shell can post a fresh board once
@@ -30,8 +31,10 @@ from pathlib import Path
 import re
 
 from enoch.app.pending_merges import (
+    BOARD_BEHIND,
     BOARD_BLOCKED,
-    BOARD_CI,
+    BOARD_CONFLICTS,
+    BOARD_DRAFT,
     BOARD_FAILED,
     BOARD_READY,
     BoardReview,
@@ -58,19 +61,18 @@ REQUEST_LIMIT = 80
 BACKLOG_PREVIEW_ITEMS = 2
 BACKLOG_LABEL_LIMIT = 36
 BACKLOG_SHORT_LABEL_LIMIT = 18
-# The open-review line is a single line: a few reviews, then "+N more".
-OPEN_REVIEWS_MAX_ITEMS = 5
-OPEN_REVIEWS_PREVIEW_ITEMS = 4
-OPEN_REVIEWS_SHORT_ITEMS = 2
-# Marker per cached watcher status, and the order groups appear in: problems
-# first, then ready reviews, then reviews still waiting for CI.
-_OPEN_REVIEW_MARKERS = {
-    BOARD_FAILED: "❌ CI failed",
-    BOARD_BLOCKED: "⚠️ blocked",
-    BOARD_READY: "✅ ready",
-    BOARD_CI: "⏳ CI",
+# The "Needs you" line is a single line: a few reviews, then "+N more".
+NEEDS_YOU_MAX_ITEMS = 5
+NEEDS_YOU_PREVIEW_ITEMS = 4
+NEEDS_YOU_SHORT_ITEMS = 2
+# Why a pending merge stopped, when that (not the review's current status) is
+# what the human needs to know, and whether asking to merge again is the fix.
+_MERGE_STOP_REASONS = {
+    "timeout": ("merge timed out", "merge timed out", True),
+    "foreign-head": ("new commits pushed", "new commits", True),
+    "update-failed": ("branch update failed", "update failed", False),
+    "cannot-update": ("out of date, can't update", "out of date", False),
 }
-_OPEN_REVIEW_ORDER = {BOARD_FAILED: 0, BOARD_BLOCKED: 0, BOARD_READY: 1, BOARD_CI: 2}
 # The quota line shows a few windows, rounded so it changes (and the board is
 # edited) only when a 10% bucket or a reset time changes. Below the exact
 # threshold the real percent is shown, since that is when it matters.
@@ -324,9 +326,12 @@ def render_task_board(
     message only when task content changes, not every minute. ``merging``
     lists reviews waiting to be merged automatically; its section appears only
     when it is non-empty. ``open_reviews`` holds the other open reviews Enoch
-    watches, with their cached status; when there are any, one ``Open PRs:``
-    line lists them. ``backlog`` holds the pending backlog items; when there
-    are any, one ``Up next:`` line previews them in promotion order.
+    watches, with their cached state; one ``Needs you:`` line lists those that
+    cannot progress without the human, each with a short reason (see
+    :func:`needs_you_reason`), and is left out when there are none. Reviews
+    still progressing on their own are not shown. ``backlog`` holds the
+    pending backlog items; when there are any, one ``Up next:`` line previews
+    them in promotion order.
     ``quota_line`` (see :func:`render_quota_line`) is shown last, just above
     the footer, when it is non-empty. ``usage_line`` (today's token usage,
     already rounded by the caller so the digest stays stable) sits just
@@ -341,7 +346,7 @@ def render_task_board(
         queue_command=queue_command,
         max_chars=max_chars - len(footer) - 2,
         merging=merging,
-        open_reviews=_open_review_order(open_reviews),
+        needs_you=_needs_you_items(open_reviews),
         backlog=promotion_order(backlog),
         quota_line=quota_line,
         held_by=held_by,
@@ -358,7 +363,7 @@ def _render_body(
     queue_command: str,
     max_chars: int,
     merging: tuple[str, ...] = (),
-    open_reviews: tuple[BoardReview, ...] = (),
+    needs_you: tuple[_NeedsYou, ...] = (),
     backlog: tuple[BacklogItem, ...] = (),
     quota_line: str = "",
     held_by: str = "",
@@ -387,11 +392,11 @@ def _render_body(
             _Section("Merging", [f"- {_short(item, REQUEST_LIMIT)}" for item in merging])
         )
     backlog_forms = _backlog_line_forms(backlog) or [""]
-    review_forms = _open_review_line_forms(open_reviews) or [""]
+    review_forms = _needs_you_line_forms(needs_you) or [""]
     # The one-line summaries give way before any task item: first the backlog
     # preview shrinks to a bare count, then the usage line and then the quota
-    # line are dropped, then the open-review line shrinks to a count and
-    # finally disappears.
+    # line are dropped, then the "Needs you" line shrinks to short reasons,
+    # fewer reviews and a count, and finally disappears.
     candidates = [(review_forms[0], line, usage_line, quota_line) for line in backlog_forms]
     if usage_line:
         candidates.append((review_forms[0], backlog_forms[-1], "", quota_line))
@@ -450,7 +455,7 @@ def _join(
         lines.extend(section.shown)
         if section.hidden:
             lines.append(f"- … {section.hidden} more (see {queue_command})")
-    # The open-review, backlog, usage and quota lines share one trailing block
+    # The "Needs you", backlog, usage and quota lines share one trailing block
     # above the footer.
     trailing = [
         line for line in (review_line, backlog_line, usage_line, quota_line) if line
@@ -460,43 +465,114 @@ def _join(
     return "\n".join(lines)
 
 
-def _open_review_order(reviews: Iterable[BoardReview]) -> tuple[BoardReview, ...]:
-    """Known statuses only, one per number: problems, then ready, then CI."""
-
-    unique = {review.number: review for review in reviews if review.status in _OPEN_REVIEW_MARKERS}
-    return tuple(
-        sorted(
-            unique.values(),
-            key=lambda review: (_OPEN_REVIEW_ORDER[review.status], review.number),
-        )
-    )
+@dataclass(frozen=True)
+class _NeedsYou:
+    label: str
+    reason: str
+    short: str
 
 
-def _open_review_line_forms(reviews: tuple[BoardReview, ...]) -> list[str]:
-    """Return the ``Open PRs:`` line from fullest to shortest, or none if empty."""
+def needs_you_reason(review: BoardReview) -> tuple[str, str] | None:
+    """Return ``(reason, short reason)`` when ``review`` needs the human.
 
-    if not reviews:
+    Returns None while the review progresses on its own: CI running, or its
+    CI watch still re-running jobs or waiting for a fix task. A draft or a
+    merge conflict never clears on its own, so it counts even then. Once the
+    CI watch has settled, nothing merges the review without a request, so:
+
+    - red CI says whether it also fails on the base branch or whether the
+      automatic fix attempts are used up;
+    - a review blocked for a non-CI reason (branch protection, such as
+      unresolved review threads) says so;
+    - a pending merge that stopped (timed out, new commits pushed, or the
+      branch could not be updated) says why;
+    - a ready or out-of-date review on Enoch's own repository asks for
+      ``merge #N``, which updates it first when needed. A ready review on
+      another repository is the human's call; it is never auto-merged.
+    """
+
+    own = not review.repository
+    ask = f", say merge #{review.number}" if own else ""
+    status = review.status
+    if status == BOARD_DRAFT:
+        return "draft", "draft"
+    if status == BOARD_CONFLICTS:
+        return "merge conflict", "conflict"
+    if not review.settled:
+        return None
+    if status == BOARD_FAILED:
+        if "main-failure" in (review.stop_reason, review.merge_stopped):
+            return "CI fails on base too", "CI red on base"
+        if (
+            review.fix_attempts
+            or review.stop_reason == "exhausted"
+            or review.merge_stopped == "fix-attempts-exhausted"
+        ):
+            return "CI red, fixes used up", "CI red"
+        return "CI red", "CI red"
+    if status == BOARD_BLOCKED:
+        return "blocked, not by CI (review threads?)", "blocked"
+    stopped = _MERGE_STOP_REASONS.get(review.merge_stopped)
+    if stopped is not None:
+        reason, short, merge_again = stopped
+        return reason + (ask if merge_again else ""), short
+    if status == BOARD_READY:
+        return ("ready" + ask if own else "ready, your call"), "ready"
+    if status == BOARD_BEHIND:
+        return "out of date" + ask, "out of date"
+    return None
+
+
+def _needs_you_items(reviews: Iterable[BoardReview]) -> tuple[_NeedsYou, ...]:
+    """The reviews that need the human, one per review, in a stable order.
+
+    Enoch's own repository comes first, then other repositories, each by
+    number, so a review keeps its place while its reason changes.
+    """
+
+    unique = {
+        (review.repository.casefold(), review.number): review
+        for review in reviews
+        if review.number
+    }
+    items = []
+    for key in sorted(unique):
+        review = unique[key]
+        reason = needs_you_reason(review)
+        if reason is not None:
+            items.append(_NeedsYou(_review_label(review), *reason))
+    return tuple(items)
+
+
+def _review_label(review: BoardReview) -> str:
+    if not review.repository:
+        return f"#{review.number}"
+    name = review.repository.rstrip("/").rsplit("/", 1)[-1]
+    return f"{name}#{review.number}"
+
+
+def _needs_you_line_forms(items: tuple[_NeedsYou, ...]) -> list[str]:
+    """Return the ``Needs you:`` line from fullest to shortest, or none if empty."""
+
+    if not items:
         return []
-    shown = (
-        len(reviews)
-        if len(reviews) <= OPEN_REVIEWS_MAX_ITEMS
-        else OPEN_REVIEWS_PREVIEW_ITEMS
-    )
-    forms = [_open_review_line(reviews, shown)]
-    if shown > OPEN_REVIEWS_SHORT_ITEMS:
-        forms.append(_open_review_line(reviews, OPEN_REVIEWS_SHORT_ITEMS))
-    forms.append(f"Open PRs: {len(reviews)}")
-    return forms
-
-
-def _open_review_line(reviews: tuple[BoardReview, ...], shown: int) -> str:
-    parts = [
-        f"#{review.number} {_OPEN_REVIEW_MARKERS[review.status]}" for review in reviews[:shown]
+    shown = len(items) if len(items) <= NEEDS_YOU_MAX_ITEMS else NEEDS_YOU_PREVIEW_ITEMS
+    forms = [
+        _needs_you_line(items, shown, short=False),
+        _needs_you_line(items, shown, short=True),
     ]
-    hidden = len(reviews) - shown
+    if shown > NEEDS_YOU_SHORT_ITEMS:
+        forms.append(_needs_you_line(items, NEEDS_YOU_SHORT_ITEMS, short=True))
+    forms.append(f"Needs you: {len(items)} PR{'' if len(items) == 1 else 's'}")
+    return list(dict.fromkeys(forms))
+
+
+def _needs_you_line(items: tuple[_NeedsYou, ...], shown: int, *, short: bool) -> str:
+    parts = [f"{item.label} {item.short if short else item.reason}" for item in items[:shown]]
+    hidden = len(items) - shown
     if hidden:
         parts.append(f"+{hidden} more")
-    return "Open PRs: " + " · ".join(parts)
+    return "Needs you: " + " · ".join(parts)
 
 
 def render_quota_line(

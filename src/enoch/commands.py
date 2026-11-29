@@ -1187,6 +1187,15 @@ def _board_usage(prefix: str) -> str:
             ),
             f"{command} repost off|on|default - turn re-posting off or on, or restore 1h 10",
             (
+                "The board shows running, queued and paused tasks, PRs waiting to merge "
+                "(Merging), and a \"Needs you:\" line with only the PRs that cannot progress "
+                "without you, each with a short reason, for example \"#N ready, say merge "
+                "#N\", \"#N merge conflict\", \"#N CI red, fixes used up\" or \"genesis#N "
+                "ready, your call\" for another repository. PRs still progressing on their "
+                "own (CI or a CI fix task running) are left out, and the line disappears "
+                f"when nothing needs you. {prefix}pr lists every open PR."
+            ),
+            (
                 f"Running {command} again posts a fresh board. The board is edited silently; "
                 "a failed edit is retried, and a board that was deleted or can no longer be "
                 "edited is replaced by a fresh one automatically. A re-posted board is sent "
@@ -1327,11 +1336,11 @@ CORE_COMMANDS = (
         "board",
         "Work",
         "[off|repost]",
-        "pin a task board that stays up to date",
+        "pin a task board that stays up to date, with the PRs that need you",
         _board_usage,
         index=(
             "[off | repost <interval> <count> | repost off|on|default] - pin a task board "
-            "that stays up to date"
+            "that stays up to date, with the PRs that need you"
         ),
     ),
     CoreCommand("stop", "stop", "Work", "", "stop the currently running task"),

@@ -6854,6 +6854,8 @@ class EnochApplication:
 
         self._reconcile_lineage_adoptions()
         if landed is not None:
+            # The board must not keep asking for a merge that just happened.
+            self.pending_merges.forget_review(landed.url)
             self._mark_update_pending(landed)
             self._mark_library_repin_pending(landed)
 
@@ -6991,7 +6993,23 @@ class EnochApplication:
             message = (
                 f"{message} Merge it with {self.command_prefix}pr merge {number or url}."
             )
+            self._track_review_for_board(url)
         self._send_auto_update_alert(message)
+
+    def _track_review_for_board(self, url: str) -> None:
+        """Keep a review nothing will merge on the board's Needs you line. Never raises."""
+
+        try:
+            self.pending_merges.track_review(_allowed_conversation_id(self.client), url)
+        except StaleDaemonEpoch:
+            raise
+        except Exception as error:  # noqa: BLE001 - the board is best effort
+            _record_system_event(
+                "ci_watch_track_failed",
+                self.root,
+                status="failed",
+                details={"url": url, "error": str(error)},
+            )
 
     def _close_superseded_repins(self, url: str) -> None:
         """Close older open re-pin reviews; the new one pins a newer main commit."""
