@@ -143,6 +143,7 @@ from enoch.evolution.events import (
     latest_open_proposal_id,
     record_evolve_event,
 )
+from enoch.app.activity import record_system_event as _record_system_event
 from enoch.app.epoch import (
     DaemonEpoch,
     StaleDaemonEpoch,
@@ -157,7 +158,6 @@ from enoch.app.notifications import (
 )
 from enoch.vcs_tools import (
     VcsError,
-    changed_files,
     delete_branch,
     current_branch,
     ensure_clean_worktree,
@@ -193,16 +193,8 @@ from enoch.providers.contracts import (
     RemotePublishResult,
 )
 from enoch.providers.forge import (
-    close_pull_request,
-    create_pull_request,
     feature_title,
     format_evolution_provenance,
-    inspect_pull_request,
-    inspect_pull_request_merge,
-    list_open_pull_requests,
-    merge_pull_request,
-    prepare_local_publish,
-    push_current_branch,
 )
 from enoch.identity import Identity, identity_file_path, load_identity
 from enoch.instance import instance_branch
@@ -466,15 +458,12 @@ from enoch.tasks.worktree import (
     TaskWorktreeState,
     list_task_worktrees,
     prepare_existing_revision_workspace,
-    prepare_task_worktree,
     remove_managed_task_worktree,
     remove_task_worktree,
     task_worktree_state,
 )
 from enoch.operations.update_tools import (
-    authoritative_branch_name as _authoritative_branch_name,
     schedule_daemon_restart as _schedule_daemon_restart,
-    task_branch_base as _task_branch_base,
 )
 from enoch.operations.updater import UpdateResult, update_from_authoritative
 from enoch.app.models import (
@@ -8764,52 +8753,6 @@ def _latest_direct_action_result_for_task(job: TaskJob, root: Path) -> str:
     return latest_result
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _evolve_task_request(candidate: EvolveCandidate, theme: str) -> str:
     lines = [
         f"Evolve candidate {candidate.id}: {candidate.title}",
@@ -9077,19 +9020,6 @@ def _record_direct_action(message: str, result: str, root: Path) -> None:
             },
         )
         ensure_long_term_memory(root)
-    except OSError:
-        return
-
-
-def _record_system_event(
-    event: str,
-    root: Path,
-    *,
-    status: str = "ok",
-    details: dict[str, Any] | None = None,
-) -> None:
-    try:
-        log_system_event(event, root=root, status=status, details=details)
     except OSError:
         return
 

@@ -47,11 +47,8 @@ from our_ark_provider_kit import (
     WorkspaceRequest,
 )
 from our_ark_github.workflow import (
-    LocalPublishResult,
     PullRequestMergeCandidate,
-    PullRequestResult,
     PullRequestTarget,
-    RemotePublishResult,
 )
 from enoch.immune import DoctorDiagnosis
 from enoch.lineage.core import (
@@ -164,6 +161,13 @@ class EnochTelegramTests(unittest.TestCase):
         self._log_system_event_patch = patch("enoch.app.core.log_system_event")
         self.log_system_event = self._log_system_event_patch.start()
         self.addCleanup(self._log_system_event_patch.stop)
+        # Core's _record_system_event is activity.record_system_event, which
+        # resolves log_system_event in activity's globals.
+        self._activity_log_system_event_patch = patch(
+            "enoch.app.activity.log_system_event", self.log_system_event
+        )
+        self._activity_log_system_event_patch.start()
+        self.addCleanup(self._activity_log_system_event_patch.stop)
         self._update_memory_patch = patch("enoch.app.core.ensure_long_term_memory")
         self.update_memory = self._update_memory_patch.start()
         self.addCleanup(self._update_memory_patch.stop)
@@ -4973,23 +4977,30 @@ class EnochTelegramTests(unittest.TestCase):
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
     @patch("enoch.app.core.respond", return_value="I can talk that through first.")
-    @patch("enoch.app.core.prepare_local_publish")
     def test_natural_message_without_marker_does_not_publish_pr(
         self,
-        prepare_local_publish: MagicMock,
         respond: MagicMock,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
     ) -> None:
+        repository = BranchlessRepositoryFixture()
+        review = IndependentReviewFixture()
         with TemporaryDirectory() as temp:
             root = Path(temp)
             client = FakeTelegramClient(allowed_chat_id=42)
-            bot = EnochApplication(load_identity(), root, client)
+            bot = EnochApplication(
+                load_identity(),
+                root,
+                client,
+                repository=repository,
+                review=review,
+            )
 
             _handle_update(bot, _message_update(chat_id=42, text="commit then open a PR for it"))
 
         respond.assert_called_once()
-        prepare_local_publish.assert_not_called()
+        self.assertEqual(repository.workspaces, {})
+        self.assertFalse(review.reviews)
         self.assertIn("I can talk that through first.", client.sent[0][1])
 
     @patch("enoch.app.core.act_in_session")
@@ -5048,16 +5059,11 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Status: completed", client.edited[-1][2])
         self.assertIn(published.identity.url, client.edited[-1][2])
 
-    @patch("enoch.app.core.create_pull_request")
-    @patch("enoch.app.core.push_current_branch")
-    @patch("enoch.app.core.prepare_local_publish")
     @patch("enoch.app.core.run_immune_system")
     @patch("enoch.app.core.delete_branch")
     @patch("enoch.app.core.switch_branch")
-    @patch("enoch.app.core._task_branch_base", return_value="origin/main")
     @patch("enoch.app.core.ensure_clean_worktree")
     @patch("enoch.app.core.current_branch", side_effect=["main", "enoch/readme", "enoch/readme"])
-    @patch("enoch.app.core.changed_files", return_value=["README.md"])
     @patch("enoch.app.core.act_in_session", return_value="Updated README.")
     @patch("enoch.app.core.respond")
     @patch("enoch.app.core.ensure_long_term_memory")
@@ -5070,41 +5076,13 @@ class EnochTelegramTests(unittest.TestCase):
         _update_memory: MagicMock,
         respond: MagicMock,
         act_in_session: MagicMock,
-        _changed_files: MagicMock,
         _current_branch: MagicMock,
         _ensure_clean_worktree: MagicMock,
-        task_branch_base: MagicMock,
         _switch_branch: MagicMock,
         _delete_branch: MagicMock,
         run_immune_system: MagicMock,
-        prepare_local_publish: MagicMock,
-        push_current_branch: MagicMock,
-        create_pull_request: MagicMock,
     ) -> None:
         run_immune_system.return_value = _doctor_result()
-        prepare_local_publish.return_value = LocalPublishResult(
-            branch="enoch/readme",
-            commit_message="Update README directly.",
-            changed_files=["README.md"],
-            diff="README.md | 1 +",
-            doctor=_doctor_result(),
-            commit_sha="abc123",
-        )
-        push_current_branch.return_value = RemotePublishResult(
-            branch="enoch/readme",
-            remote="origin",
-            pushed=True,
-            ahead_count=1,
-            compare_url="https://github.com/our-ark/enoch/compare/main...enoch/readme?expand=1",
-        )
-        create_pull_request.return_value = PullRequestResult(
-            branch="enoch/readme",
-            title="Update README",
-            body="body",
-            created=True,
-            url="https://github.com/our-ark/enoch/pull/2",
-            fallback_url="https://github.com/our-ark/enoch/compare/main...enoch/readme?expand=1",
-        )
         self.resolve_task_context_snapshot.return_value = TaskContextSnapshot(
             context="Use the earlier README scope decision.",
             source="chat-snapshot",
@@ -5140,10 +5118,6 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Conversation context snapshot:", act_in_session.call_args.args[1])
         self.assertIn("Use the earlier README scope decision.", act_in_session.call_args.args[1])
         self.assertNotIn("Edit phase:", act_in_session.call_args.args[1])
-        prepare_local_publish.assert_not_called()
-        push_current_branch.assert_not_called()
-        create_pull_request.assert_not_called()
-        task_branch_base.assert_not_called()
         self.assertEqual(repository.workspaces, {})
         self.assertEqual(len(review.reviews), 1)
         self.assertEqual(len(client.sent), 2)
@@ -5159,7 +5133,6 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("https://reviews.invalid/review-1", status.history[-1].result)
 
     @patch("enoch.app.core.run_immune_system")
-    @patch("enoch.app.core.changed_files", return_value=["README.md"])
     @patch(
         "enoch.app.core.act_in_session",
         return_value="The preserved README edit already satisfies the request.",
@@ -5167,7 +5140,6 @@ class EnochTelegramTests(unittest.TestCase):
     def test_retry_validates_and_publishes_preserved_worktree_diff(
         self,
         _act_in_session: MagicMock,
-        _changed_files: MagicMock,
         run_immune_system: MagicMock,
     ) -> None:
         run_immune_system.return_value = _doctor_result()
@@ -5523,9 +5495,6 @@ class EnochTelegramTests(unittest.TestCase):
         direct_worker.join.assert_called_once()
         queued_worker.join.assert_called_once()
 
-    @patch("enoch.app.core.create_pull_request")
-    @patch("enoch.app.core.push_current_branch")
-    @patch("enoch.app.core.prepare_local_publish")
     @patch("enoch.app.core.delete_branch")
     @patch("enoch.app.core.switch_branch")
     @patch("enoch.app.core.ensure_clean_worktree")
@@ -5536,33 +5505,7 @@ class EnochTelegramTests(unittest.TestCase):
         _ensure_clean_worktree: MagicMock,
         _switch_branch: MagicMock,
         _delete_branch: MagicMock,
-        prepare_local_publish: MagicMock,
-        push_current_branch: MagicMock,
-        create_pull_request: MagicMock,
     ) -> None:
-        prepare_local_publish.return_value = LocalPublishResult(
-            branch="enoch/readme",
-            commit_message="Update README directly.",
-            changed_files=["README.md"],
-            diff="README.md | 1 +",
-            doctor=_doctor_result(),
-            commit_sha="abc123",
-        )
-        push_current_branch.return_value = RemotePublishResult(
-            branch="enoch/readme",
-            remote="origin",
-            pushed=True,
-            ahead_count=1,
-            compare_url="https://github.com/our-ark/enoch/compare/main...enoch/readme?expand=1",
-        )
-        create_pull_request.return_value = PullRequestResult(
-            branch="enoch/readme",
-            title="Update README",
-            body="body",
-            created=True,
-            url="https://github.com/our-ark/enoch/pull/2",
-            fallback_url="https://github.com/our-ark/enoch/compare/main...enoch/readme?expand=1",
-        )
         repository = BranchlessRepositoryFixture()
         review = IndependentReviewFixture()
         with TemporaryDirectory() as temp:
@@ -5621,9 +5564,7 @@ class EnochTelegramTests(unittest.TestCase):
         _switch_branch.assert_not_called()
         self.assertIn("https://reviews.invalid/review-1", status.running.result)
         self.assertIn("Review review-1", status.running.result)
-        prepare_local_publish.assert_not_called()
-        push_current_branch.assert_not_called()
-        create_pull_request.assert_not_called()
+        self.assertEqual(len(review.reviews), 1)
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
