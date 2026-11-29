@@ -132,7 +132,9 @@ class EndedTaskReviewTests(unittest.TestCase):
         forge = self._forge()
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(app, AgentRuntimeTimedOut("deadline"), merge_policy="auto")
 
         self.assertEqual(finished.status, "failed")
@@ -221,7 +223,9 @@ class EndedTaskReviewTests(unittest.TestCase):
         forge.provider.list_fn.side_effect = ForgeProviderError("GitHub is down")
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(app, AgentRuntimeTimedOut("deadline"))
 
         self.assertEqual(finished.status, "failed")

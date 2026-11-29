@@ -24,8 +24,8 @@ from enoch.app.core import (
     CI_REPAIR_TRIGGER,
     EnochApplication,
     TaskContextSnapshot,
-    _repository_from_remote_url,
 )
+from enoch.app.reviews import _repository_from_remote_url
 from enoch.app.auto_update import LandedReview
 from enoch.app.execution_context import CURRENT_TASK_WORKER_ID
 from enoch.app.merge_policy import (
@@ -389,7 +389,9 @@ class LandBeforeNextTests(unittest.TestCase):
         forge = self._pending_forge()
         app = self._app(forge, chat)
 
-        with patch("enoch.app.core._record_system_event") as events:
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.reviews._record_system_event", events
+        ):
             finished = self._run(
                 app,
                 f"Precondition not met; stopping without changes. See {URL}.",
@@ -480,7 +482,7 @@ class LandBeforeNextTests(unittest.TestCase):
             "1111111\trefs/heads/enoch/example-task-branch-2\n"
             "2222222\trefs/heads/enoch/example-task-branch"
         )
-        with patch("enoch.app.core.run_git") as run_git:
+        with patch("enoch.app.reviews.run_git") as run_git:
             run_git.return_value = MagicMock(returncode=0, stdout=listing)
             self.assertEqual(app._remote_branch_revision(TASK_BRANCH), "2222222")
             command = run_git.call_args.args[0]
