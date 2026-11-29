@@ -300,6 +300,7 @@ class CompactCommandIndexTests(unittest.TestCase):
             ("stop the running task", "stop", "stop the currently running task"),
             ("how much quota is left", "quota", "[gpt|claude|all]"),
             ("where did my tokens go this week", "usage", "[today|7d]"),
+            ("start a fresh conversation session", "session", "[new]"),
             ("switch to another model", "config", "model"),
             ("raise reasoning effort", "config", "reasoning-effort"),
             ("clean up task 5's worktree", "worktree", "cleanup <task-id>"),

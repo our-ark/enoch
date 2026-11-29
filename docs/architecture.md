@@ -87,6 +87,22 @@ response; failed calls receive it again on their next request. Local commands
 such as `/help` and `/status` do not need this model turn, and startup context
 cannot independently resume an old task.
 
+The conversation session is keyed `<provider>:<chat id>:<generation>` and is
+rotated, provider-neutrally, only at a request boundary: before a new human
+message starts, never on a retried attempt of the same message, and never
+between a message's action loop, its task-context snapshot call and its
+post-action reply turn. `enoch.app.sessions` keeps the per-chat generation,
+turn count, last turn's input tokens and last activity time in private
+`conversation_sessions.json`. It rotates when the previous conversation turn's
+recorded input exceeded the configured threshold (after a minimum number of
+turns, so a fresh session cannot churn), after an idle gap, or on `/session
+new`, which only requests a rotation for the next message. A new key is a new
+runtime session, so the context above is delivered again, together with a
+capped carry-over of the latest logged human messages and replies, labelled as
+data. Activity syncs go to the current generation but are not conversation
+turns. If the bookkeeping fails, the current session continues and one system
+event is recorded.
+
 Every conversation turn, task-context snapshot request, and post-action reply
 turn still ends with a one-line reminder of the safety-critical rules: actions
 only through one exact action block, merges only from the human's explicit

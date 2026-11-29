@@ -245,7 +245,7 @@ class EnochTelegramTests(unittest.TestCase):
                 self.assertTrue(image_path.exists())
                 self.assertEqual(image_path.read_bytes(), b"\xff\xd8\xfftelegram-photo")
                 self.assertIn("这是什么花？", prompt)
-                self.assertEqual(kwargs["session_key"], "telegram:42")
+                self.assertEqual(kwargs["session_key"], "telegram:42:1")
                 return "这是一朵向日葵。"
 
             respond.side_effect = inspect_image
@@ -383,7 +383,7 @@ class EnochTelegramTests(unittest.TestCase):
         _handle_update(bot, _message_update(chat_id=42, text="hello"))
 
         respond.assert_called_once()
-        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42")
+        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
         self.assertIn("Enoch wrapper instructions:", respond.call_args.args[1])
         self.assertIn("/do", respond.call_args.args[1])
         self.assertIn("/task", respond.call_args.args[1])
@@ -521,7 +521,7 @@ class EnochTelegramTests(unittest.TestCase):
         _handle_update(bot, _message_update(chat_id=42, text="/unknown"))
 
         respond.assert_called_once()
-        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42")
+        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
         log_conversation_turn.assert_called_once()
         update_memory.assert_called_once_with(ROOT)
         self.assertEqual(client.sent[0][1], "natural reply")
@@ -2354,7 +2354,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertEqual(snapshot.context, "Build the reminders feature discussed earlier.")
         self.assertEqual(snapshot.source, "chat-snapshot")
         respond.assert_called_once()
-        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42")
+        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
         self.assertIn("Task context snapshot request:", respond.call_args.args[1])
         self.assertIn("do it", respond.call_args.args[1])
 
@@ -4914,7 +4914,7 @@ class EnochTelegramTests(unittest.TestCase):
             _handle_update(bot, _message_update(chat_id=42, text="我想让 Enoch 支持 reminders"))
 
         respond.assert_called_once()
-        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42")
+        self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
         self.assertIn("Enoch wrapper instructions:", respond.call_args.args[1])
         self.assertIn("Action-capable conversation:", respond.call_args.args[1])
         self.assertIn("/do", respond.call_args.args[1])
@@ -4961,7 +4961,7 @@ class EnochTelegramTests(unittest.TestCase):
             bot = EnochApplication(load_identity(), root, client)
             _handle_update(bot, _message_update(chat_id=42, text="make the README clearer"))
 
-            self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42")
+            self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
             self.assertIn("/do", respond.call_args.args[1])
             self.assertIn("/task", respond.call_args.args[1])
             self.assertEqual(client.edited, [])
