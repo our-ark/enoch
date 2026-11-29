@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Iterator
 from uuid import uuid4
 
@@ -14,6 +15,8 @@ from enoch.state import StateCorruptionError, atomic_write, file_transaction, lo
 
 
 SCHEMA_VERSION = 1
+# Epoch files whose guard the current thread holds (see daemon_epoch_guard).
+_HELD_GUARDS = threading.local()
 
 
 class StaleDaemonEpoch(RuntimeError):
@@ -98,17 +101,38 @@ def daemon_epoch_guard(
     expected: DaemonEpoch,
     root: Path | None = None,
 ) -> Iterator[None]:
-    """Hold the epoch lock across one external side effect and its receipt."""
+    """Hold the epoch lock across one external side effect and its receipt.
+
+    Re-entrant within one thread: a guard nested inside another guard of the
+    same epoch file (for example a queue update made by a hook that runs
+    inside a fenced effect) checks the epoch again under the lock the outer
+    guard already holds. Taking the file lock a second time, on a new file
+    descriptor, would block forever.
+    """
 
     path = daemon_epoch_path(root)
-    with file_transaction(path):
-        current = _parse_epoch(_load_epoch_data(path).get("current"))
-        if current is None or current.token != expected.token:
-            actual = current.generation if current is not None else "none"
-            raise StaleDaemonEpoch(
-                f"Daemon epoch {expected.generation} is stale; current epoch is {actual}."
-            )
+    key = str(path.resolve())
+    held: set[str] = _HELD_GUARDS.__dict__.setdefault("paths", set())
+    if key in held:
+        _require_epoch_token(expected, path)
         yield
+        return
+    with file_transaction(path):
+        _require_epoch_token(expected, path)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+
+
+def _require_epoch_token(expected: DaemonEpoch, path: Path) -> None:
+    current = _parse_epoch(_load_epoch_data(path).get("current"))
+    if current is None or current.token != expected.token:
+        actual = current.generation if current is not None else "none"
+        raise StaleDaemonEpoch(
+            f"Daemon epoch {expected.generation} is stale; current epoch is {actual}."
+        )
 
 
 def _load_epoch_data(path: Path) -> dict:

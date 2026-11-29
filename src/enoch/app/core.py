@@ -355,6 +355,7 @@ from enoch.tasks.queue import (
     TaskJob,
     TaskQueueStatus,
     TaskAlreadyExists,
+    TaskDependencyError,
     TaskRetryError,
     task_has_unfinished_review,
 )
@@ -484,6 +485,8 @@ from enoch.app.reviews import (
     _review_label,
 )
 from enoch.app.updates import UpdatesMixin, _summarize_for_log
+from enoch.app.task_dependencies import TaskDependenciesMixin, chains_queued_work
+from enoch.tasks.dependencies import dependency_index
 from enoch.app.task_board import (
     EDIT_GONE,
     EDIT_TRANSIENT,
@@ -550,6 +553,11 @@ _CURRENT_OUTPUT_REJECTIONS: ContextVar[int] = ContextVar(
 _CURRENT_THREAD_ID: ContextVar[MessageId | None] = ContextVar(
     "enoch_thread_id", default=None
 )
+# True while a conversation action runs a command: its result is the receipt
+# the agent reads, so queued work must name its task id there.
+_CURRENT_CONVERSATION_ACTION: ContextVar[bool] = ContextVar(
+    "enoch_conversation_action", default=False
+)
 
 
 def _load_provider_cursor(name: str, root: Path | None = None) -> Cursor | None:
@@ -610,7 +618,7 @@ def _shutdown_message(
     return channel_shutdown_message(identity, provider, reason, display_name=display_name)
 
 
-class EnochApplication(ReviewsMixin, UpdatesMixin):
+class EnochApplication(ReviewsMixin, UpdatesMixin, TaskDependenciesMixin):
     embedding_api_version = EMBEDDING_API_VERSION
 
     def __init__(
@@ -722,7 +730,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         self.runtime_access = RuntimeAccessResumer(
             root,
             paused_tasks=lambda: tuple(job for job in self.workflow.inspect().paused
-                                      if not job.needs_attention),
+                                      if not job.needs_attention and not job.dependency_blocked),
             quota=lambda: self._runtime_quota_snapshot(),
             probe=lambda: self._probe_runtime_access(),
             resume=lambda: self._auto_resume_paused_tasks(),
@@ -804,6 +812,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
             ),
             queue_fix=self._queue_ci_fix_task,
             task_status=self._task_status_for,
+            review_outcome=self._record_review_outcome,
         )
         reconcile_extension_schedules(
             {
@@ -2339,6 +2348,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
             journal=journal,
             respond=respond_to_actions,
             execute=lambda action, index: self._execute_conversation_action(event, action, index),
+            chains_work=chains_queued_work,
             persist=self.effect_fence.run,
             finalize=lambda reply: self._finish_conversation_reply(
                 reply,
@@ -2412,6 +2422,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         action_event = replace(event, text=text)
         event_key = _CURRENT_EVENT_KEY.get()
         token = _CURRENT_EVENT_KEY.set(f"{event_key}:conversation:{index}" if event_key else "")
+        receipt_token = _CURRENT_CONVERSATION_ACTION.set(True)
         try:
             reply = self._dispatch_registered_command(action_event, command, action.argument, text, text)
         except StaleDaemonEpoch:
@@ -2423,6 +2434,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
             })
             return ActionResult(f"{self.display_name} could not run {action.command}: {error}", stop=True)
         finally:
+            _CURRENT_CONVERSATION_ACTION.reset(receipt_token)
             _CURRENT_EVENT_KEY.reset(token)
         if reply is None:
             return ActionResult(f"Unknown operation {action.command!r}. Inspect help and choose a registered operation.")
@@ -2454,6 +2466,12 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         except RequestOptionError as error:
             return f"{error} Nothing was started."
         argument, merge_policy = options.request, options.merge
+        if options.after is not None:
+            return (
+                f"--after only works with {self.command_prefix}task: {self.command_prefix}do runs "
+                f"work now. Use {self.command_prefix}task --after={options.after} <request>. "
+                "Nothing was started."
+            )
         if not argument:
             return f"Use {self.command_prefix}do [--merge=auto|never] <request> to run work now."
         if not self.profile.workflow.allow_direct_work:
@@ -2616,7 +2634,8 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
             self.workflow.record_status_message(direct_task.id, message_id)
         self._start_direct_work_worker(direct_task, session_key=session_key)
         if message_id is not None:
-            return ""
+            # The agent's receipt names the task, so a next step can wait for it.
+            return f"Started #{direct_task.id}." if _CURRENT_CONVERSATION_ACTION.get() else ""
         return f"Started task #{direct_task.id}. {self.display_name} is working on it now."
 
     def _run_tracked_inline_work(
@@ -4173,14 +4192,20 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         if subcommand == "resume" and resume_target is None:
             return f"Use {self.command_prefix}task resume <id|all> to continue paused tasks."
         merge_policy = ""
+        depends_on = None
         if cancel_id is None and retry_id is None and resume_target is None:
             try:
                 options = split_request_options(argument)
             except RequestOptionError as error:
                 return f"{error} Nothing was queued."
-            argument, merge_policy = options.request, options.merge
+            argument, merge_policy, depends_on = options.request, options.merge, options.after
             if not argument:
-                return f"Use {self.command_prefix}task [--merge=auto|never] <request> to queue background work."
+                return (
+                    f"Use {self.command_prefix}task [--merge=auto|never] [--after=<id>] <request> "
+                    "to queue background work."
+                )
+            if depends_on is not None and not self._supports_task_dependencies():
+                return "This workflow engine cannot make a task wait for another. Nothing was queued."
         if cancel_id is not None:
             cancelled = self.workflow.cancel(cancel_id)
             if cancelled is None:
@@ -4219,6 +4244,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 trigger="/task",
                 reason=snapshot.codex_unavailable_reason,
                 merge_policy=merge_policy,
+                depends_on=depends_on,
             )
         if snapshot.error:
             return f"{self.display_name} could not prepare conversation context for that task yet: {snapshot.error}"
@@ -4233,15 +4259,26 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 context_source=snapshot.source,
                 idempotency_key=_event_idempotency_key("task"),
                 **_merge_option(merge_policy),
+                **_dependency_option(depends_on),
                 **self._profile_task_options(),
             )
+        except TaskDependencyError as error:
+            return f"{error} Nothing was queued."
         except (OSError, ValueError):
             return f"{self.display_name} could not queue that task."
+        # The receipt always names the new task, so the next step of a series
+        # can be queued with --after=<id>.
+        receipt = _format_compact_task_queued(job.id, after=job.depends_on)
         if self._compact_task_messages():
             # The board shows the queue; the start line is sent when it runs.
-            return _format_compact_task_queued(job.id)
+            return receipt
         status = self.workflow.inspect()
         position = status.pending_count
+        waits = (
+            f" Starts after #{job.depends_on} completed and its PR landed."
+            if job.depends_on is not None
+            else ""
+        )
         message = self._format_work_status(
             WorkStatusMessage(
                 chat_id=chat_id,
@@ -4250,7 +4287,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 started_at=time.monotonic(),
                 task_id=job.id,
                 status="queued",
-                latest_update=f"Queued at position {position}.",
+                latest_update=f"Queued at position {position}.{waits}",
                 context=job.context,
                 merge=merge_policy_label(job.merge_policy),
             )
@@ -4264,7 +4301,9 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         if message_id is not None:
             self._work_status_messages[job.id] = message_id
             self.workflow.record_status_message(job.id, message_id)
-            return ""
+            # The status message is the human's receipt; the agent still
+            # needs the task id in its action result.
+            return receipt if _CURRENT_CONVERSATION_ACTION.get() else ""
         return f"Queued task #{job.id}. {self.display_name} will work on it in the background when idle."
 
     def _show_task(self, task_id: int | None) -> str:
@@ -4275,7 +4314,12 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         job = self.workflow.find(task_id)
         if job is None:
             return f"{self.display_name} has no task #{task_id}."
-        return _format_task_details(job, task_label=self.profile.presentation.task_label)
+        dependency = ""
+        if job.depends_on is not None:
+            dependency = dependency_index(self.workflow.inspect()).describe(job)
+        return _format_task_details(
+            job, task_label=self.profile.presentation.task_label, dependency=dependency
+        )
 
     def _retry_task(self, task_id: int) -> str:
         original = self.workflow.find(task_id)
@@ -4303,6 +4347,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         if self._compact_task_messages():
             queued = _format_compact_task_queued(job.id, retry_of=task_id)
             return f"{queued} {continues}" if continues else queued
+        receipt = _format_compact_task_queued(job.id, retry_of=task_id)
         position = self.workflow.inspect().pending_count
         retry_kind = (
             "held task"
@@ -4345,7 +4390,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         if message_id is not None:
             self._work_status_messages[job.id] = message_id
             self.workflow.record_status_message(job.id, message_id)
-            return ""
+            return receipt if _CURRENT_CONVERSATION_ACTION.get() else ""
         queued = f"Queued retry task #{job.id} for {retry_kind} #{task_id}."
         return f"{queued} {continues}" if continues else queued
 
@@ -4358,6 +4403,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         trigger: str,
         reason: str,
         merge_policy: str = "",
+        depends_on: int | None = None,
     ) -> str:
         try:
             job = self.workflow.enqueue(
@@ -4371,6 +4417,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 trigger=trigger,
                 idempotency_key=_event_idempotency_key(f"paused:{trigger}"),
                 **_merge_option(merge_policy),
+                **_dependency_option(depends_on),
                 **self._profile_task_options(),
             )
             paused = self.workflow.pause(
@@ -4379,6 +4426,8 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 event_actor="system",
                 trigger="runtime-unavailable",
             )
+        except TaskDependencyError as error:
+            return f"{error} Nothing was queued."
         except (OSError, ValueError):
             return f"{self.display_name} could not preserve that task while agent runtime access is unavailable."
         if paused is None:
@@ -4411,7 +4460,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         if message_id is not None:
             self._work_status_messages[job.id] = message_id
             self.workflow.record_status_message(job.id, message_id)
-            return ""
+            return warning if _CURRENT_CONVERSATION_ACTION.get() else ""
         return warning
 
     def _resume_tasks(self, argument: str, *, trigger: str = "/task resume") -> str:
@@ -4422,6 +4471,11 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 task_id = int(cleaned.lstrip("#"))
             except ValueError:
                 return f"Use {self.command_prefix}task resume <id|all> to continue paused tasks."
+        overriding = None
+        if task_id is not None:
+            paused_job = self.workflow.find(task_id)
+            if paused_job is not None and paused_job.dependency_blocked:
+                overriding = paused_job.depends_on
         resumed = self.workflow.resume(
             task_id=task_id,
             trigger=trigger,
@@ -4444,6 +4498,11 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
             if any(job.needs_attention for job in paused):
                 return self._recovery_hold_message(paused)
             return "No tasks are paused for agent runtime access."
+        if overriding is not None:
+            self._continue_resumed_tasks(
+                resumed, latest_update=f"Resumed to run without waiting for #{overriding}."
+            )
+            return f"Resumed task #{task_id}. It runs without waiting for #{overriding}."
         self._continue_resumed_tasks(resumed)
         task_ids = ", ".join(f"#{job.id}" for job in resumed)
         noun = "task" if len(resumed) == 1 else "tasks"
@@ -5476,6 +5535,10 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
         )
 
     def _maybe_start_task_worker(self) -> None:
+        if not self._stopping:
+            # A queued task whose earlier task failed or did not land pauses
+            # (the human hears once); one whose dependency cleared is requeued.
+            self._settle_task_dependencies()
         with self._task_worker_lock:
             if self._stopping:
                 return
@@ -5497,6 +5560,9 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
                 if not any(_is_ci_fix_task(job) for job in status.pending):
                     return
             elif status.pending_count == 0 and self._promote_next_backlog_if_idle() is None:
+                return
+            elif status.pending_count and not self._dependencies_admit_work(status):
+                # Every queued task waits for an earlier task's PR to land.
                 return
             self._task_worker = threading.Thread(
                 target=self._run_task_worker,
@@ -5540,6 +5606,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin):
             if max_tasks is not None and len(task_ids) >= max_tasks:
                 reason = "limit"
                 break
+            self._settle_task_dependencies()
             if self._land_hold() is not None:
                 job = self.workflow.start_next(triggers=CI_FIX_TRIGGERS)
                 if job is None:
@@ -7112,6 +7179,12 @@ def _merge_option(merge_policy: str) -> dict[str, str]:
     """``merge_policy`` keyword for workflow.enqueue, only when it is set."""
 
     return {"merge_policy": merge_policy} if merge_policy else {}
+
+
+def _dependency_option(depends_on: int | None) -> dict[str, int]:
+    """``depends_on`` keyword for workflow.enqueue, only when it is set."""
+
+    return {"depends_on": depends_on} if depends_on is not None else {}
 
 
 def _continue_review_line(job: TaskJob) -> str:

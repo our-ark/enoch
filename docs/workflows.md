@@ -175,6 +175,61 @@ schedule. Pause, resume, run-now, declaration upgrades, and extension removal
 change schedule state without bypassing queue ownership. Task-level retry and
 recovery remain responsibilities of the workflow engine.
 
+## Task dependencies
+
+A queued task can wait for one earlier task: `/task --after=<id> <request>`
+(it combines with `--merge=auto|never`; `/do` refuses it because it runs work
+now). The dependency is stored on the task as `depends_on` and shown by
+`/task show`, `/queue` and the task board. The conversation agent queues an
+approved ordered series in one message: the first step as usual, then each
+next step with `--after=<id from the previous receipt>`. The request text of a
+chained step no longer needs to check that the previous PR landed.
+
+`enoch.tasks.dependencies` decides from the queue state alone:
+
+- **Ready**: the earlier task completed and every PR it published landed, or
+  it completed without publishing a PR. The task runs normally.
+- **Waiting**: the earlier task is still queued, running or paused, or its PR
+  is still on its way: CI running, a pending merge (including a branch that is
+  behind and being updated), or a PR nobody asked to merge yet. The task stays
+  queued and is not on the board's "needs you" list (the PR itself is, when it
+  needs the human). Later tasks without a dependency may start before it.
+- **Blocked**: the earlier task failed, timed out, was stopped, cancelled or
+  reverted, or completed with a captured revision it never published, or its
+  PR was closed without merging, hit a merge conflict, or had its pending
+  merge cancelled or stopped (timed out, new commits pushed, red CI, branch
+  update failed, and so on). The task moves to Paused with a short reason such
+  as `#94 failed` or `#94 PR #91 merge conflict`. It is not run or deleted. The
+  human hears once, and the board lists it under `Needs you (resume or cancel)`
+  with that reason. `/task resume <id>` runs it anyway; `/task cancel <id>`
+  drops it. `/task resume all` and automatic resumes (runtime access,
+  restarts) skip it.
+
+A dependency-paused task does not hold the rest of the queue, unlike tasks
+paused for runtime access, and it is not counted in `paused_count`. A task
+waiting on a paused or blocked step keeps waiting until the human decides;
+cancelling that step pauses it in turn. A retry stands in for the task it
+retries: after `/task retry <id>` of the failed step, the paused tasks after it
+go back to the queue and wait for the retry. Asking to merge a stopped PR
+again requeues them the same way, to wait for it to land. Tasks without a
+dependency behave exactly as before.
+
+How a PR ended is recorded on the task that published it
+(`TaskJob.review_outcomes`) by the existing review tracking, with no extra
+forge polling: the pending-merge watcher (landed, stopped with its reason,
+cancelled, closed), CI and board tracking of published reviews (landed,
+closed, merge conflict, no longer tracked after 14 days), and Enoch's own
+landings through `/pr merge` and PR auto-merge. A new merge request clears a
+stopped outcome. The daemon settles dependencies before it starts work, once
+per poll cycle and between tasks.
+
+Engines declare this optional feature as `WORKFLOW_FEATURE_TASK_DEPENDENCIES`
+and implement `TaskDependencyWorkflow` (`settle_dependencies()` and
+`record_review_outcome(url, outcome)`); `enqueue()` then accepts `depends_on`
+in queued mode. With an engine that lacks it, `--after` is refused and nothing
+else changes. The local engine stores the new fields only when they are set,
+so older queue files load unchanged.
+
 ## Contract behavior
 
 `enqueue()` accepts `mode="queued"`, `"front"`, or `"direct"`. `start_next()`

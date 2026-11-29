@@ -15,6 +15,7 @@ from enoch.tasks.queue import (
 from enoch.tasks.payloads import ExtensionArtifactReference, JsonValue
 from enoch.tasks.recovery import ExtensionRecoveryHook
 from enoch.tasks.completion import CompletionGate, CompletionHook
+from enoch.tasks.dependencies import DependencySettlement
 
 
 WORKFLOW_API_VERSION = 4
@@ -23,6 +24,7 @@ WORKFLOW_FEATURE_ARTIFACT_REFERENCES = "artifact_references"
 WORKFLOW_FEATURE_EXECUTION_LANES = "execution_lanes"
 WORKFLOW_FEATURE_EXTENSION_RECOVERY = "extension_recovery"
 WORKFLOW_FEATURE_COMPLETION_GATES = "completion_gates"
+WORKFLOW_FEATURE_TASK_DEPENDENCIES = "task_dependencies"
 EnqueueMode = Literal["queued", "front", "direct"]
 FinalTaskStatus = Literal["completed", "failed", "cancelled"]
 
@@ -63,6 +65,21 @@ class EndedTaskReviewWorkflow(Protocol):
         task_id: int,
         review_urls: tuple[str, ...],
     ) -> TaskJob | None: ...
+
+
+@runtime_checkable
+class TaskDependencyWorkflow(Protocol):
+    """Optional: tasks that wait for one earlier task (``/task --after=<id>``).
+
+    Engines that declare ``WORKFLOW_FEATURE_TASK_DEPENDENCIES`` accept
+    ``depends_on`` in ``enqueue`` (queued mode) and implement these methods;
+    see enoch.tasks.dependencies. Engines without it still work: Enoch then
+    refuses ``--after`` and never calls them.
+    """
+
+    def settle_dependencies(self) -> DependencySettlement: ...
+
+    def record_review_outcome(self, review_url: str, outcome: str) -> tuple[TaskJob, ...]: ...
 
 
 @runtime_checkable

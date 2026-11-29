@@ -53,7 +53,7 @@ from enoch.app.presentation import (
 )
 from enoch.state import StateCorruptionError
 from enoch.app.merge_policy import wants_auto_merge
-from enoch.app.pending_merges import OPEN_REVIEW_LIST_LIMIT, PendingMerge, parse_review_url
+from enoch.app.pending_merges import LANDED, OPEN_REVIEW_LIST_LIMIT, PendingMerge, parse_review_url
 
 
 # Trigger of the automatic CI fix tasks the pending-merge watcher queues.
@@ -111,6 +111,7 @@ class ReviewsMixin:
             if current.state == "landed":
                 self.pending_merges.discard(current)
                 self._after_requested_merge()
+                self._record_review_outcome(current.identity.url, LANDED)
                 return _format_review_land_result(ReviewLandResult(
                     review=current.identity, status="landed", revision=current.landed_revision,
                     landed_at=current.landed_at,
@@ -192,6 +193,8 @@ class ReviewsMixin:
         if landed is not None:
             # The board must not keep asking for a merge that just happened.
             self.pending_merges.forget_review(landed.url)
+            # A task waiting for the task that published it may start now.
+            self._record_review_outcome(landed.url, LANDED)
             self._mark_update_pending(landed)
             self._mark_library_repin_pending(landed)
 
@@ -892,6 +895,7 @@ class ReviewsMixin:
             if current.state == "landed":
                 self.pending_merges.discard(current)
                 self._after_requested_merge()
+                self._record_review_outcome(current.identity.url, LANDED)
                 return f"{label} is already merged."
             plan = self.pending_merges.plan(chat_id, current, task_id=task_id)
             _record_system_event(

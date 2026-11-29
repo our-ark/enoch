@@ -30,6 +30,7 @@ from enoch.evolution.evidence import (
 from enoch.evolution.events import EVOLVE_SOURCES, EvolveEvent, load_evolve_events
 from enoch.evolution.sources.experience import ExperienceRecord, load_experience_records
 from enoch.tasks.events import TASK_SOURCES
+from enoch.tasks.dependencies import dependency_index
 from enoch.tasks.queue import TaskJob, TaskQueueStatus, task_queue_status
 
 
@@ -53,6 +54,12 @@ def _task_status_message(
     held = [job for job in status.paused if job.needs_attention]
     if held:
         lines.append("- needs operator attention (retry or cancel): " + ", ".join(f"#{job.id}" for job in held))
+    blocked = [job for job in status.paused if job.dependency_blocked]
+    if blocked:
+        lines.append(
+            "- paused after a failed or unlanded step (resume or cancel): "
+            + ", ".join(f"#{job.id} ({job.dependency_reason})" for job in blocked)
+        )
     lines.append(f"- backlog: {backlog.pending_count}")
     lines.append(f"- cron: {cron.active_count} active, {cron.paused_count} paused")
     return "\n".join(lines)
@@ -66,23 +73,28 @@ def _format_tasks_report(
     status = task_status or task_queue_status(root)
     backlog = backlog_status(root)
     cron = cron_status(root)
+    dependencies = dependency_index(status)
+
+    def item(job: TaskJob) -> str:
+        return _format_task_list_item(job, dependency=dependencies.describe(job))
+
     lines = ["Tasks:"]
     if status.running is None:
         lines.append("Running: none")
     else:
-        lines.append(f"Running: {_format_task_list_item(status.running)}")
+        lines.append(f"Running: {item(status.running)}")
 
     lines.append("")
     lines.append("Queued:")
     if status.pending:
-        lines.extend(f"- {_format_task_list_item(job)}" for job in status.pending)
+        lines.extend(f"- {item(job)}" for job in status.pending)
     else:
         lines.append("- none")
 
     lines.append("")
     lines.append("Paused:")
     if status.paused:
-        lines.extend(f"- {_format_task_list_item(job)}" for job in status.paused)
+        lines.extend(f"- {item(job)}" for job in status.paused)
     else:
         lines.append("- none")
 
@@ -109,10 +121,19 @@ def _format_tasks_report(
     return "\n".join(lines)
 
 
-def _format_task_list_item(job: TaskJob) -> str:
-    label = "needs attention; retry or cancel" if job.needs_attention else job.status
+def _format_task_list_item(job: TaskJob, *, dependency: str = "") -> str:
+    """One task line for ``/queue``; ``dependency`` describes the task it waits for."""
+
+    if job.needs_attention:
+        label = "needs attention; retry or cancel"
+    elif job.dependency_blocked:
+        label = "paused, needs you; resume or cancel"
+    else:
+        label = job.status
     item = f"#{job.id} [{label}] {_clip_activity_text(job.text, limit=120)}"
     details = []
+    if job.depends_on is not None:
+        details.append(f"after {dependency or f'#{job.depends_on}'}")
     if job.parent_task_id is not None:
         details.append(f"retry of #{job.parent_task_id}")
     if job.review_urls:

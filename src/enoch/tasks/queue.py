@@ -33,6 +33,16 @@ from enoch.tasks.payloads import (
 )
 from enoch.state import StateCorruptionError, file_transaction, load_json_object
 from enoch.tasks.recovery import RECOVERY_HOLD_TRIGGER, ExtensionRecoveryDecision
+from enoch.tasks.dependencies import (
+    BLOCKED,
+    DEPENDENCY_CLEARED_TRIGGER,
+    DEPENDENCY_PAUSE_TRIGGER,
+    REVIEW_LANDED,
+    DependencyIndex,
+    DependencySettlement,
+    published_reviews,
+    review_key,
+)
 from enoch.tasks.completion import (
     CompletionGate, CompletionSnapshot, CompletionDecision, TERMINAL_CHILD_STATES, gate_time,
 )
@@ -129,10 +139,31 @@ class TaskJob:
     completion_gate: CompletionGate | None = None
     completion_evidence: dict[str, str] = field(default_factory=dict)
     completion_revision: str = ""
+    # Task dependencies (enoch.tasks.dependencies). All optional, and stored
+    # only when set, so queues written before they existed load unchanged.
+    # The earlier task this one waits for (``/task --after=<id>``).
+    depends_on: int | None = None
+    # Short reason while paused because that earlier task did not land.
+    dependency_reason: str = ""
+    # Set by ``/task resume <id>`` on a dependency-paused task: run anyway.
+    dependency_overridden: bool = False
+    # How each review this task published ended: url -> "landed", "closed",
+    # "conflicts", "merge-cancelled", or why its pending merge stopped.
+    review_outcomes: dict[str, str] = field(default_factory=dict)
 
     @property
     def needs_attention(self) -> bool:
         return self.status == "paused" and self.pause_trigger == RECOVERY_HOLD_TRIGGER
+
+    @property
+    def dependency_blocked(self) -> bool:
+        """Paused because the task it depends on failed or its PR did not land.
+
+        Such a task waits for the human (resume runs it anyway, cancel drops
+        it). Unlike other paused tasks it does not hold the rest of the queue.
+        """
+
+        return self.status == "paused" and self.pause_trigger == DEPENDENCY_PAUSE_TRIGGER
 
     # Compatibility aliases for task queue schema <= 11 and workflow API v1.
     @property
@@ -167,6 +198,9 @@ class TaskJob:
 @dataclass(frozen=True)
 class TaskQueueStatus:
     pending_count: int
+    # Paused tasks that hold the queue. Tasks paused on a blocked dependency
+    # (``TaskJob.dependency_blocked``) wait for the human without holding it,
+    # so they are listed in ``paused`` but not counted here.
     paused_count: int = 0
     running: TaskJob | None = None
     pending: tuple[TaskJob, ...] = ()
@@ -254,6 +288,10 @@ class TaskRetryError(ValueError):
     pass
 
 
+class TaskDependencyError(ValueError):
+    """A task cannot depend on the given task (missing, later, or already blocked)."""
+
+
 class TaskAlreadyExists(RuntimeError):
     def __init__(self, job: TaskJob) -> None:
         super().__init__(f"Task #{job.id} already exists for this chat update.")
@@ -292,7 +330,16 @@ def enqueue_task(
     extension_artifact_refs: tuple[ExtensionArtifactReference, ...] = (),
     execution_lane: str = "",
     merge_policy: str = "",
+    depends_on: int | None = None,
 ) -> TaskJob:
+    """Queue a task at the end of the queue.
+
+    ``depends_on`` names an earlier task this one waits for: it starts only
+    once that task completed and its PR landed (see enoch.tasks.dependencies).
+    Raises ``TaskDependencyError`` when that task does not exist, is not
+    earlier, or already failed or did not land.
+    """
+
     cleaned = " ".join(text.split())
     if not cleaned:
         raise ValueError("Task text is required.")
@@ -314,10 +361,14 @@ def enqueue_task(
         context_source.strip(),
         execution_lane,
     )
+    if depends_on is not None:
+        depends_on = _required_positive_int(depends_on, "Task dependency")
     with _queue_transaction(root):
         data = _load_queue(root)
         if existing := _find_task_by_idempotency_key(data, idempotency_key):
             return existing
+        if depends_on is not None:
+            _check_new_dependency(data, depends_on)
         job = TaskJob(
             id=_next_id(data),
             chat_id=chat_id,
@@ -345,14 +396,35 @@ def enqueue_task(
             execution_lane=execution_lane,
             idempotency_key=idempotency_key.strip(),
             merge_policy=_merge_policy(merge_policy),
+            depends_on=depends_on,
         )
         pending = data.setdefault("pending", [])
         pending.append(_job_to_dict(job))
         data["next_id"] = job.id + 1
         _write_queue(data, root)
         _record_task_event_safely(job, "created", root, event_actor=event_actor, trigger=trigger)
-        _record_task_event_safely(job, "queued", root, event_actor=event_actor, trigger=trigger)
+        _record_task_event_safely(
+            job,
+            "queued",
+            root,
+            event_actor=event_actor,
+            trigger=trigger,
+            related_task_id=depends_on,
+        )
         return job
+
+
+def _check_new_dependency(data: dict, depends_on: int) -> None:
+    """Refuse a dependency on a missing, later or already blocked task."""
+
+    if depends_on >= _next_id(data) or _find_task(data, depends_on) is None:
+        raise TaskDependencyError(f"Task #{depends_on} does not exist.")
+    probe = TaskJob(
+        id=_next_id(data), chat_id="probe", text="probe", created_at="", depends_on=depends_on
+    )
+    state = DependencyIndex(_all_jobs(data)).state(probe)
+    if state.state == BLOCKED:
+        raise TaskDependencyError(f"Task #{depends_on} cannot be waited for: {state.reason}.")
 
 
 def retry_failed_task(
@@ -818,6 +890,9 @@ def begin_next_task(
             for job in _paused_jobs(data)
             if job.execution_lane
         }
+        # A task waiting for an earlier task (or blocked on it, until it is
+        # paused) never starts; later tasks may start before it.
+        dependencies = DependencyIndex(_all_jobs(data))
         ready_index = next(
             (
                 index
@@ -825,6 +900,7 @@ def begin_next_task(
                 if _task_is_due(candidate)
                 and (allowed is None or candidate.id in allowed)
                 and (triggers is None or candidate.trigger in triggers)
+                and dependencies.state(candidate).allows_start
                 and _lane_predecessors_finished(
                     candidate,
                     [job for job in pending[:index] if allowed is None or job.id in allowed],
@@ -1161,6 +1237,14 @@ def resume_paused_tasks(
     event_actor: str = "human",
     trigger: str = "/task resume",
 ) -> tuple[TaskJob, ...]:
+    """Move paused tasks back to the front of the queue.
+
+    Without ``task_id`` (``resume all`` and automatic resumes) recovery holds
+    and tasks paused on a blocked dependency are skipped: both need the human.
+    Resuming a dependency-paused task by id runs it anyway, without waiting
+    for the task it depends on.
+    """
+
     with _queue_transaction(root):
         data = _load_queue(root)
         paused = _paused_jobs(data)
@@ -1171,10 +1255,12 @@ def resume_paused_tasks(
             for job in paused
             if (task_id is None or job.id == task_id)
             and job.pause_trigger != RECOVERY_HOLD_TRIGGER
+            and (task_id is not None or not job.dependency_blocked)
         ]
         if not selected:
             return ()
         selected_ids = {job.id for job in selected}
+        overridden = {job.id for job in selected if job.dependency_blocked}
         resumed = tuple(
             _replace_job(
                 job,
@@ -1185,6 +1271,11 @@ def resume_paused_tasks(
                 worker_pid=None,
                 worker_heartbeat_at="",
                 worker_lease_id="",
+                **(
+                    {"dependency_overridden": True, "dependency_reason": ""}
+                    if job.id in overridden
+                    else {}
+                ),
             )
             for job in selected
         )
@@ -1206,12 +1297,139 @@ def resume_paused_tasks(
                 event_actor=event_actor,
                 trigger=trigger,
                 result=(
-                    "Resumed after the daemon restarted."
+                    f"Resumed to run without waiting for #{job.depends_on}."
+                    if job.id in overridden
+                    else "Resumed after the daemon restarted."
                     if job.pause_trigger == DAEMON_RESTART_PAUSE_TRIGGER
                     else "Resumed after agent runtime access was restored."
                 ),
             )
         return resumed
+
+
+def settle_task_dependencies(root: Path | None = None) -> DependencySettlement:
+    """Pause queued tasks whose dependency is blocked; requeue ones it no longer blocks.
+
+    A queued task whose earlier task failed, timed out, was stopped or
+    cancelled, or whose PR did not land, moves to Paused with a short reason
+    (``dependency_reason``); it is neither run nor deleted. A task paused that
+    way goes back to the front of the queue once its dependency is no longer
+    blocked, for example after ``/task retry`` of the earlier task or once its
+    PR landed after all; it then waits or runs as usual. Returns the tasks
+    moved, so the caller can notify the human once per pause. Tasks without a
+    dependency are never touched.
+    """
+
+    with _queue_transaction(root):
+        data = _load_queue(root)
+        pending = _pending_jobs(data)
+        paused = _paused_jobs(data)
+        if not any(job.depends_on is not None for job in (*pending, *paused)):
+            return DependencySettlement()
+        dependencies = DependencyIndex(_all_jobs(data))
+        newly_paused: list[TaskJob] = []
+        kept: list[TaskJob] = []
+        for job in pending:
+            state = dependencies.state(job)
+            if state.state != BLOCKED:
+                kept.append(job)
+                continue
+            newly_paused.append(
+                _replace_job(
+                    job,
+                    status="paused",
+                    pause_trigger=DEPENDENCY_PAUSE_TRIGGER,
+                    dependency_reason=state.reason,
+                )
+            )
+        requeued: list[TaskJob] = []
+        still_paused: list[TaskJob] = []
+        for job in paused:
+            if job.dependency_blocked and dependencies.state(job).state != BLOCKED:
+                requeued.append(
+                    _replace_job(job, status="pending", pause_trigger="", dependency_reason="")
+                )
+            else:
+                still_paused.append(job)
+        if not newly_paused and not requeued:
+            return DependencySettlement()
+        data["pending"] = [_job_to_dict(job) for job in (*requeued, *kept)]
+        data["paused"] = [_job_to_dict(job) for job in (*still_paused, *newly_paused)]
+        _write_queue(data, root)
+        for job in newly_paused:
+            _record_task_event_safely(
+                job,
+                "paused",
+                root,
+                event_actor="system",
+                trigger=DEPENDENCY_PAUSE_TRIGGER,
+                result=job.dependency_reason,
+                related_task_id=job.depends_on,
+            )
+        for job in requeued:
+            _record_task_event_safely(
+                job,
+                "resumed",
+                root,
+                event_actor="system",
+                trigger=DEPENDENCY_CLEARED_TRIGGER,
+                result=f"Queued again to wait for #{job.depends_on}.",
+                related_task_id=job.depends_on,
+            )
+        return DependencySettlement(paused=tuple(newly_paused), requeued=tuple(requeued))
+
+
+def record_task_review_outcome(
+    review_url: str,
+    outcome: str,
+    root: Path | None = None,
+) -> tuple[TaskJob, ...]:
+    """Record how a review ended on every task that published it.
+
+    ``outcome`` is ``landed``, ``closed``, ``conflicts``, ``merge-cancelled``
+    or why its pending merge stopped. An empty ``outcome`` forgets an earlier
+    non-landed outcome (the review was asked to merge again). ``landed`` is
+    final. A task whose own request names the review (for example a CI fix
+    task) did not publish it and is left alone. Returns the updated tasks.
+    """
+
+    key = review_key(review_url)
+    outcome = outcome.strip().lower()
+    if not key:
+        return ()
+    with _queue_transaction(root):
+        data = _load_queue(root)
+        updated: list[TaskJob] = []
+
+        def update(job: TaskJob) -> TaskJob:
+            url = next((item for item in published_reviews(job) if review_key(item) == key), "")
+            if not url:
+                return job
+            current = next(
+                (value for item, value in job.review_outcomes.items() if review_key(item) == key),
+                "",
+            )
+            if current == REVIEW_LANDED or current == outcome:
+                return job
+            outcomes = {
+                item: value
+                for item, value in job.review_outcomes.items()
+                if review_key(item) != key
+            }
+            if outcome:
+                outcomes[url] = outcome
+            changed = _replace_job(job, review_outcomes=outcomes)
+            updated.append(changed)
+            return changed
+
+        for section in ("pending", "paused", "awaiting", "history"):
+            data[section] = [_job_to_dict(update(job)) for job in _section_jobs(data, section)]
+        running = _parse_job(data.get("running"))
+        if running is not None:
+            data["running"] = _job_to_dict(update(running))
+        if updated:
+            _write_queue(data, root)
+        return tuple(updated)
 
 
 def regress_task(
@@ -2253,7 +2471,7 @@ def task_queue_status(root: Path | None = None) -> TaskQueueStatus:
         paused = tuple(_paused_jobs(data))
         return TaskQueueStatus(
             pending_count=len(pending),
-            paused_count=len(paused),
+            paused_count=sum(not job.dependency_blocked for job in paused),
             running=_parse_job(data.get("running")),
             pending=pending,
             paused=paused,
@@ -2324,6 +2542,12 @@ def _job_has_unpublished_revision(job: TaskJob) -> bool:
         and job.publish_stage in {"committed", "pushed", "captured", "review_published"}
         and not _job_has_confirmed_published_review(job)
     )
+
+
+def task_has_unpublished_revision(job: TaskJob) -> bool:
+    """True when ``job`` captured a revision that was never published as a review."""
+
+    return _job_has_unpublished_revision(job)
 
 
 def _reconciliation_request_mismatch(
@@ -2550,6 +2774,17 @@ def _history_jobs(data: dict) -> list[TaskJob]:
     return [job for job in jobs if job is not None]
 
 
+def _all_jobs(data: dict) -> list[TaskJob]:
+    running = _parse_job(data.get("running"))
+    return [
+        *_pending_jobs(data),
+        *_paused_jobs(data),
+        *_section_jobs(data, "awaiting"),
+        *([running] if running is not None else []),
+        *_history_jobs(data),
+    ]
+
+
 def _find_task(data: dict, task_id: int | None) -> TaskJob | None:
     if task_id is None:
         return None
@@ -2759,6 +2994,7 @@ def _parse_job(raw: object) -> TaskJob | None:
     pause_trigger = str(raw.get("pause_trigger") or "").strip()
     result_message_id = normalize_message_id(raw.get("result_message_id"))
     merge_policy = _merge_policy(raw.get("merge_policy"))
+    depends_on = _positive_int(raw.get("depends_on"))
     try:
         gate_raw = raw.get("completion_gate")
         completion_gate = None if gate_raw is None else CompletionGate(
@@ -2853,6 +3089,10 @@ def _parse_job(raw: object) -> TaskJob | None:
         completion_gate=completion_gate,
         completion_evidence=dict(completion_evidence),
         completion_revision=str(raw.get("completion_revision") or ""),
+        depends_on=depends_on,
+        dependency_reason=str(raw.get("dependency_reason") or "").strip() if depends_on else "",
+        dependency_overridden=bool(raw.get("dependency_overridden")) and depends_on is not None,
+        review_outcomes=_parse_review_outcomes(raw.get("review_outcomes")),
     )
 
 
@@ -2935,6 +3175,10 @@ def _job_to_dict(job: TaskJob | None) -> dict:
         } if job.completion_gate else None),
         "completion_evidence": dict(job.completion_evidence),
         "completion_revision": job.completion_revision,
+        **({"depends_on": job.depends_on} if job.depends_on is not None else {}),
+        **({"dependency_reason": job.dependency_reason} if job.dependency_reason else {}),
+        **({"dependency_overridden": True} if job.dependency_overridden else {}),
+        **({"review_outcomes": dict(job.review_outcomes)} if job.review_outcomes else {}),
     }
 
 
@@ -3005,9 +3249,23 @@ def _replace_job(job: TaskJob, **changes: object) -> TaskJob:
         "pause_trigger": job.pause_trigger,
         "result_message_id": job.result_message_id,
         "merge_policy": job.merge_policy,
+        "depends_on": job.depends_on,
+        "dependency_reason": job.dependency_reason,
+        "dependency_overridden": job.dependency_overridden,
+        "review_outcomes": dict(job.review_outcomes),
     }
     values.update(changes)
     return TaskJob(**values)
+
+
+def _parse_review_outcomes(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(url).strip(): str(outcome).strip().lower()
+        for url, outcome in value.items()
+        if str(url or "").strip() and str(outcome or "").strip()
+    }
 
 
 def _merge_policy(value: object) -> str:

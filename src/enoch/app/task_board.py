@@ -332,6 +332,10 @@ def render_task_board(
     still progressing on their own are not shown. ``backlog`` holds the
     pending backlog items; when there are any, one ``Up next:`` line previews
     them in promotion order.
+    A task paused because the task it depends on failed or its PR did not
+    land (``TaskJob.dependency_blocked``) needs the human: it is listed under
+    ``Needs you (resume or cancel)`` with its short reason, not under Paused.
+    A queued task waiting for an earlier task says ``(after #N)``.
     ``quota_line`` (see :func:`render_quota_line`) is shown last, just above
     the footer, when it is non-empty. ``usage_line`` (today's token usage,
     already rounded by the caller so the digest stays stable) sits just
@@ -380,13 +384,23 @@ def _render_body(
             [_running_item(status.running)] if status.running is not None else [],
         ),
         _Section(queued, [_task_item(job) for job in status.pending]),
-        _Section("Paused", [_task_item(job) for job in status.paused if not job.needs_attention]),
+        _Section(
+            "Paused",
+            [
+                _task_item(job)
+                for job in status.paused
+                if not job.needs_attention and not job.dependency_blocked
+            ],
+        ),
     ]
     held = [job for job in status.paused if job.needs_attention]
+    blocked = [job for job in status.paused if job.dependency_blocked]
     if status.awaiting:
         sections.append(_Section("Awaiting completion", [_task_item(job) for job in status.awaiting]))
     if held:
         sections.append(_Section("Needs attention (retry or cancel)", [_task_item(job) for job in held]))
+    if blocked:
+        sections.append(_Section("Needs you (resume or cancel)", [_task_item(job) for job in blocked]))
     if merging:
         sections.append(
             _Section("Merging", [f"- {_short(item, REQUEST_LIMIT)}" for item in merging])
@@ -719,6 +733,10 @@ def _task_item(job: TaskJob) -> str:
     item = f"- #{job.id} {_short(job.text, REQUEST_LIMIT)}"
     if job.parent_task_id is not None:
         item += f" (retry of #{job.parent_task_id})"
+    if job.dependency_blocked:
+        item += f" ({job.dependency_reason or f'#{job.depends_on} did not land'})"
+    elif job.depends_on is not None and job.status == "pending" and not job.dependency_overridden:
+        item += f" (after #{job.depends_on})"
     return item
 
 

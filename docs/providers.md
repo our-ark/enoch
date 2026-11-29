@@ -596,6 +596,13 @@ count, before any task item is hidden. It is absent when nothing needs the
 human and carries no times, so the board is edited only when what needs the
 human changes. `/pr` still lists every open review.
 
+The same review tracking also tells the task queue how each task's PR ended
+(landed, closed, merge conflict, or why its pending merge stopped or was
+cancelled). A task queued with `/task --after=<id>` uses it to run once that
+PR landed, or to pause for the human when it did not; see
+[Task dependencies](workflows.md#task-dependencies). The board lists such a
+paused task in its own `Needs you (resume or cancel)` section.
+
 Ordinary queued tasks require `runtime.execute`, `vcs.inspect`,
 `vcs.authoritative`, `vcs.workspace`, `vcs.capture`, and `forge.review`.
 Enoch verifies those grants and the required repository features before
