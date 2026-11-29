@@ -538,6 +538,11 @@ the real pins. The `recursive-descent-evidence` CI artifact records both birth
 gates per generation, exact revisions, raw validation output, and test skips.
 Passing the normal core suite alone is not this recursive compatibility check.
 
+The trade-offs between full-body descent and extending Enoch as a dependency,
+and a proposal for layered extension, are recorded in
+[`docs/agent-inheritance-and-extension.md`](docs/agent-inheritance-and-extension.md)
+(discussion only, not implemented).
+
 ## Provenance
 
 - created by: Genesis
