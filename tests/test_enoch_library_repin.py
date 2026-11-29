@@ -25,7 +25,7 @@ from enoch.app.library_repin import (
     remote_branch_exists,
     repin_workspace,
 )
-from enoch.app.pending_merges import load_pending_merges
+from enoch.app.pending_merges import load_ci_watches, load_pending_merges
 from enoch.identity import load_identity
 from enoch.library_pins import read_pins
 from enoch.tasks.config import save_pr_auto_merge
@@ -266,8 +266,23 @@ class ApplicationRepinTests(unittest.TestCase):
         (text,) = self.texts()
         self.assertIn("opened PR #120 to re-pin every library", text)
         self.assertIn("/pr merge 120", text)
-        # Auto-merge is off: nothing is registered for merging.
+        # Auto-merge is off: nothing is registered for merging, so the PR is
+        # tracked for the board's Needs you line (no CI notices or repairs).
         self.assertEqual(load_pending_merges(self.root), ())
+        (watch,) = load_ci_watches(self.root)
+        self.assertEqual((watch.number, watch.task_id, watch.settled), (120, 0, True))
+
+    def test_auto_merge_does_not_track_the_repin_pr_twice(self) -> None:
+        self.repos.merge(_change_library)
+        save_pr_auto_merge(True, self.root)
+        app = self.app()
+
+        self.land(app)
+        app._maybe_run_library_repin()
+
+        # Its pending merge is on the Merging section; nothing else tracks it.
+        self.assertEqual(len(load_pending_merges(self.root)), 1)
+        self.assertEqual(load_ci_watches(self.root), ())
 
     def test_auto_merge_registers_the_repin_pr(self) -> None:
         self.repos.merge(_change_library)

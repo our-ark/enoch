@@ -5,7 +5,7 @@ authorization of fix-task pushes (option A: covered by the original merge
 request and listed in the final message), the attempt limit, the paused
 timeout and its overall cap, failures that also happen on the base branch,
 conflicts, restarts, and the watch-only path for reviews nobody asked to merge,
-including the cached status it keeps for the task board's open-review line.
+including the cached state it keeps for the task board's "Needs you" line.
 The forge is an in-memory fake; GitHub specifics are tested with mocked gh in
 the github workflow tests.
 """
@@ -32,7 +32,7 @@ from enoch.app.core import EnochApplication
 from enoch.app.execution_context import CURRENT_TASK_ID
 from enoch.app.pending_merges import BoardReview, load_ci_watches, load_pending_merges
 from enoch.identity import load_identity
-from our_ark_provider_kit import ReviewCheck, ReviewCheckFailure
+from our_ark_provider_kit import ForgeProviderError, ReviewCheck, ReviewCheckFailure
 from tests.test_enoch_application import _Chat, _Runtime
 from tests.test_enoch_pending_merges import START, URL, _Forge, _review
 
@@ -554,6 +554,14 @@ class WatchOnlyTests(_Harness):
         app._watch_published_reviews(job)
         return forge, app
 
+    def _settled(self):
+        """The review's CI watch is done; it is only tracked for the board now."""
+
+        (watch,) = load_ci_watches(self.root)
+        self.assertTrue(watch.settled)
+        self.assertEqual(watch.waiting_for, "")
+        return watch
+
     def test_published_review_is_watched_and_green_is_reported_once(self) -> None:
         chat = _Chat()
         forge, app = self._watched(chat)
@@ -570,7 +578,8 @@ class WatchOnlyTests(_Harness):
 
         self.assertEqual(chat.sent, [("room-1", "✅ PR #91 CI passed. Ready to merge.")])
         self.assertEqual(forge.merges, [])
-        self.assertEqual(load_ci_watches(self.root), ())
+        self.assertEqual(self._settled().stop_reason, "green")
+        self.assertNotIn("Watching CI", app._pr("room-1", ""))
 
     def test_reviews_the_task_was_only_asked_about_are_not_watched(self) -> None:
         forge = _Forge(ci_repair=True)
@@ -616,7 +625,7 @@ class WatchOnlyTests(_Harness):
             ("room-1", f"❌ PR #91 CI still fails (CI / test) after an automatic fix attempt (task #{fix.id})."),
         )
         self.assertEqual(forge.merges, [])
-        self.assertEqual(load_ci_watches(self.root), ())
+        self.assertEqual(self._settled().stop_reason, "exhausted")
 
     def test_infrastructure_failure_is_rerun_once_without_notice(self) -> None:
         chat = _Chat()
@@ -655,7 +664,7 @@ class WatchOnlyTests(_Harness):
         forge, app = self._watched(chat)
         self.now = START + timedelta(hours=6)
         app.pending_merges.tick()
-        self.assertEqual(load_ci_watches(self.root), ())
+        self.assertEqual(self._settled().stop_reason, "timeout")
         self.assertEqual(chat.sent, [])
 
     def test_watches_survive_a_restart_without_duplicate_notices(self) -> None:
@@ -688,12 +697,16 @@ class WatchOnlyTests(_Harness):
 
 
 class BoardStatusTests(_Harness):
-    """The watcher's cached per-review status that the task board reads."""
+    """The watcher's cached per-review state that the task board reads."""
 
-    def _tracked(self, chat: _Chat | None = None) -> tuple[_Forge, EnochApplication]:
+    def _tracked(
+        self, chat: _Chat | None = None, *, authoritative: bool = True
+    ) -> tuple[_Forge, EnochApplication]:
         forge = _Forge(merge_state="BLOCKED", checks=PENDING, ci_repair=True)
-        # The review is open on Enoch's own (authoritative) repository.
-        forge.provider.list_fn.side_effect = lambda root=None, limit=20: (forge.status,)
+        # Whether the review is open on Enoch's own (authoritative) repository.
+        forge.provider.list_fn.side_effect = lambda root=None, limit=20: (
+            (forge.status,) if authoritative else ()
+        )
         app = self._app(forge, chat)
         app.pending_merges.tracked_interval_seconds = 0
         app._watch_published_reviews(
@@ -704,24 +717,35 @@ class BoardStatusTests(_Harness):
     def _board(self, app: EnochApplication) -> tuple[BoardReview, ...]:
         return app.pending_merges.board_reviews()
 
+    def _statuses(self, app: EnochApplication) -> tuple[tuple[int, str, bool], ...]:
+        return tuple((review.number, review.status, review.settled) for review in self._board(app))
+
+    def _watch(self):
+        (watch,) = load_ci_watches(self.root)
+        return watch
+
     def test_green_review_stays_on_the_board_until_it_is_closed(self) -> None:
         chat = _Chat()
         forge, app = self._tracked(chat)
         self.assertEqual(self._board(app), ())  # not yet known to be authoritative
 
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "ci"),))
+        self.assertEqual(self._statuses(app), ((91, "ci", False),))
 
         forge.set(merge_state_status="CLEAN", checks=GREEN)
         app.pending_merges.tick()
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "ready"),))
+        self.assertEqual(self._board(app), (BoardReview(91, "ready", stop_reason="green"),))
         self.assertEqual(chat.sent, [("room-1", "✅ PR #91 CI passed. Ready to merge.")])
         self.assertNotIn("Watching CI", app._pr("room-1", ""))
 
         forge.set(merge_state_status="BEHIND")
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "ci"),))
+        self.assertEqual(self._statuses(app), ((91, "behind", True),))
+
+        forge.set(merge_state_status="CLEAN", checks=PENDING)
+        app.pending_merges.tick()
+        self.assertEqual(self._statuses(app), ((91, "ci", True),))
 
         forge.set(state="MERGED")
         app.pending_merges.tick()
@@ -729,17 +753,17 @@ class BoardStatusTests(_Harness):
         self.assertEqual(load_ci_watches(self.root), ())
         self.assertEqual(len(chat.sent), 1)
 
-    def test_red_ci_on_a_stale_base_is_ci_not_failed(self) -> None:
+    def test_red_ci_on_a_stale_base_is_out_of_date_not_failed(self) -> None:
         forge, app = self._tracked()
         forge.contains_base = False
         forge.set(merge_state_status="UNSTABLE", checks=RED)
 
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "ci"),))
+        self.assertEqual(self._board(app)[0].status, "behind")
 
         forge.contains_base = True
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "failed"),))
+        self.assertEqual(self._board(app)[0].status, "failed")
 
     def test_stale_base_uses_the_shared_base_freshness_rule(self) -> None:
         forge = _Forge(merge_state="BLOCKED", checks=PENDING, ci_repair=True, base_freshness=True)
@@ -756,23 +780,62 @@ class BoardStatusTests(_Harness):
         forge.set(merge_state_status="UNSTABLE", checks=RED)
 
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "ci"),))
+        self.assertEqual(self._board(app)[0].status, "behind")
         self.assertTrue(forge.provider.base_freshness_fn.called)
 
         forge.stale_heads.clear()
         app.pending_merges.tick()
-        self.assertEqual(self._board(app), (BoardReview(91, "failed"),))
+        self.assertEqual(self._board(app)[0].status, "failed")
 
-    def test_conflicts_are_blocked(self) -> None:
+    def test_draft_conflicts_and_non_ci_blocks_are_told_apart(self) -> None:
         forge, app = self._tracked()
-        forge.set(merge_state_status="DIRTY", mergeable="CONFLICTING", checks=GREEN)
+        cases = (
+            ({"merge_state_status": "DIRTY", "mergeable": "CONFLICTING"}, "conflicts"),
+            ({"merge_state_status": "DIRTY", "mergeable": "CONFLICTING", "is_draft": True}, "draft"),
+            ({"merge_state_status": "BLOCKED", "mergeable": "MERGEABLE", "is_draft": False}, "blocked"),
+        )
+        forge.set(checks=GREEN)
+        for status, expected in cases:
+            with self.subTest(expected=expected):
+                forge.set(**status)
+                app.pending_merges.tick()
+                self.assertEqual(self._board(app)[0].status, expected)
+
+    def test_settled_watch_records_why_it_settled_and_its_fix_attempts(self) -> None:
+        forge, app = self._tracked()
+        forge.set(merge_state_status="UNSTABLE", checks=RED)
+        app.pending_merges.tick()
+        (fix,) = self._fix_tasks(app)
+        self.assertEqual(self._statuses(app), ((91, "failed", False),))
+
+        self._push_fix(forge, fix.id, "fix-w", "Fix")
+        app.pending_merges.tick()
+        forge.set(checks=RED)
+        app.pending_merges.tick()
+
+        (review,) = self._board(app)
+        self.assertEqual(
+            (review.status, review.settled, review.stop_reason, review.fix_attempts),
+            ("failed", True, "exhausted", 1),
+        )
+
+    def test_failure_that_also_happens_on_the_base_is_recorded(self) -> None:
+        forge, app = self._tracked()
+        forge.set(merge_state_status="UNSTABLE", checks=RED)
+        app.pending_merges.tick()
+        (fix,) = self._fix_tasks(app)
+        record_ci_fix_result(
+            fix.id,
+            CiFixResult("main-failure", review_url="https://github.com/our-ark/enoch/pull/120"),
+            self.root,
+        )
 
         app.pending_merges.tick()
-        app.pending_merges.tick()
 
-        self.assertEqual(self._board(app), (BoardReview(91, "blocked"),))
+        (review,) = self._board(app)
+        self.assertEqual((review.status, review.stop_reason), ("failed", "main-failure"))
 
-    def test_review_with_a_pending_merge_is_left_to_the_merging_line(self) -> None:
+    def test_review_with_a_pending_merge_is_left_to_the_merging_section(self) -> None:
         forge, app = self._tracked()
         app.pending_merges.tick()
         app._pr("room-1", "merge 91")
@@ -780,15 +843,141 @@ class BoardStatusTests(_Harness):
         self.assertEqual(len(load_pending_merges(self.root)), 1)
         self.assertEqual(self._board(app), ())
 
-    def test_reviews_on_other_repositories_are_not_tracked_after_ci(self) -> None:
+    def test_stopped_merge_is_recorded_on_the_watch_until_merge_is_asked_again(self) -> None:
         forge, app = self._tracked()
-        forge.provider.list_fn.side_effect = lambda root=None, limit=20: ()
         forge.set(merge_state_status="CLEAN", checks=GREEN)
+        app.pending_merges.tick()
+        forge.set(merge_state_status="BLOCKED", checks=PENDING)
+        app._pr("room-1", "merge 91")
+
+        self.now = START + timedelta(hours=2)
+        app.pending_merges.tick()
+
+        self.assertEqual(load_pending_merges(self.root), ())
+        self.assertEqual(self._watch().merge_stopped, "timeout")
+        self.assertEqual(self._board(app)[0].merge_stopped, "timeout")
+
+        app._pr("room-1", "merge 91")
+        self.assertEqual(self._watch().merge_stopped, "")
+
+    def test_stopped_merge_without_a_watch_is_tracked_for_the_board(self) -> None:
+        forge = _Forge(merge_state="BEHIND", checks=PENDING, ci_repair=True)
+        forge.provider.list_fn.side_effect = lambda root=None, limit=20: (forge.status,)
+        forge.update_errors = [ForgeProviderError("protected branch")] * 3
+        app = self._app(forge)
+        app._pr("room-1", "merge 91")
+        self.assertEqual(load_ci_watches(self.root), ())
+
+        app.pending_merges.tick()
+        app.pending_merges.tick()
+        app.pending_merges.tick()
+
+        self.assertEqual(load_pending_merges(self.root), ())
+        watch = self._watch()
+        self.assertEqual((watch.settled, watch.merge_stopped), (True, "update-failed"))
+        # The merge check just read the review: the board shows what the stop
+        # established at once, and the first tracked check waits an interval.
+        self.assertEqual(
+            self._board(app),
+            (BoardReview(91, "behind", merge_stopped="update-failed"),),
+        )
+        with patch.object(
+            app.pending_merges, "_inspect", wraps=app.pending_merges._inspect
+        ) as inspect:
+            app.pending_merges.tick()
+        inspect.assert_not_called()
+        app.pending_merges.tracked_interval_seconds = 0
+        forge.set(merge_state_status="DIRTY", mergeable="CONFLICTING")
+        app.pending_merges.tick()
+        self.assertEqual(
+            self._board(app),
+            (BoardReview(91, "conflicts", merge_stopped="update-failed"),),
+        )
+
+    def test_board_lists_the_review_only_while_it_needs_the_human(self) -> None:
+        def needs_you(app: EnochApplication) -> list[str]:
+            text = app._render_task_board().text
+            return [row for row in text.splitlines() if row.startswith("Needs you")]
+
+        forge, app = self._tracked()
+        app.pending_merges.tick()
+        self.assertEqual(needs_you(app), [])  # CI running
+
+        forge.set(merge_state_status="UNSTABLE", checks=RED)
+        app.pending_merges.tick()
+        self.assertEqual(len(self._fix_tasks(app)), 1)
+        self.assertEqual(needs_you(app), [])  # a CI fix task is queued
+
+        (fix,) = self._fix_tasks(app)
+        self._push_fix(forge, fix.id, "fix-w", "Fix")
+        app.pending_merges.tick()
+        forge.set(merge_state_status="CLEAN", checks=GREEN)
+        app.pending_merges.tick()
+        self.assertEqual(needs_you(app), ["Needs you: #91 ready, say merge #91"])
+
+        forge.set(merge_state_status="BLOCKED", checks=PENDING)
+        app._pr("room-1", "merge 91")
+        app.pending_merges.tick()
+        self.assertEqual(needs_you(app), [])
+        self.assertIn("Merging:\n- #91 (waiting for CI)", app._render_task_board().text)
+
+        self.now = START + timedelta(hours=2)
+        app.pending_merges.tick()
+        self.assertEqual(needs_you(app), ["Needs you: #91 merge timed out, say merge #91"])
+
+    def test_review_landed_directly_leaves_the_board_at_once(self) -> None:
+        forge, app = self._tracked()
+        forge.set(merge_state_status="CLEAN", checks=GREEN)
+        app.pending_merges.tick()
+        app.pending_merges.tick()
+        self.assertEqual(self._board(app)[0].status, "ready")
+
+        # No tracked re-check happens before the next board refresh.
+        app.pending_merges.tracked_interval_seconds = 3600
+        app._pr("room-1", "merge 91")
+
+        self.assertEqual(len(forge.merges), 1)
+        self.assertEqual(self._board(app), ())
+        self.assertNotIn("Needs you", app._render_task_board().text)
+
+    def test_closed_review_leaves_nothing_to_track(self) -> None:
+        forge = _Forge(merge_state="BLOCKED", checks=PENDING, ci_repair=True)
+        app = self._app(forge)
+        app._pr("room-1", "merge 91")
+        forge.set(state="CLOSED")
 
         app.pending_merges.tick()
 
-        self.assertEqual(self._board(app), ())
+        self.assertEqual(load_pending_merges(self.root), ())
         self.assertEqual(load_ci_watches(self.root), ())
+
+    def test_reviews_on_other_repositories_stay_tracked_with_their_repository(self) -> None:
+        forge, app = self._tracked(authoritative=False)
+        forge.set(merge_state_status="CLEAN", checks=GREEN)
+
+        app.pending_merges.tick()
+        app.pending_merges.tick()
+
+        self.assertEqual(
+            self._board(app),
+            (BoardReview(91, "ready", repository="our-ark/enoch", stop_reason="green"),),
+        )
+
+    def test_track_review_adds_a_settled_watch_once(self) -> None:
+        forge = _Forge(merge_state="CLEAN", checks=GREEN, ci_repair=True)
+        forge.provider.list_fn.side_effect = lambda root=None, limit=20: (forge.status,)
+        chat = _Chat()
+        app = self._app(forge, chat)
+
+        self.assertTrue(app.pending_merges.track_review("room-1", URL))
+        self.assertFalse(app.pending_merges.track_review("room-1", URL))
+        self.assertFalse(app.pending_merges.track_review(None, URL))
+        self.assertFalse(app.pending_merges.track_review("room-1", "not a review"))
+        app.pending_merges.tick()
+
+        self.assertEqual(self._board(app), (BoardReview(91, "ready"),))
+        self.assertEqual(chat.sent, [])
+        self.assertEqual(self._fix_tasks(app), ())
 
 
 if __name__ == "__main__":

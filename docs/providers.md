@@ -560,6 +560,42 @@ is never merged by the PR auto-merge policy or a `--merge=auto` override, and
 the message asks the human to decide. An explicit merge request still lands
 it as usual, and `/task retry` continues on the same review and branch.
 
+After a watched review's CI watch settles, Enoch keeps tracking the review,
+on its own repository or another one, until it is merged or closed. It
+re-checks the review at most every 3 minutes, for up to 14 days. A pending
+merge that stops on a review nothing watches starts tracking it too, and so
+does a library re-pin PR while PR auto-merge is off. The watcher caches what
+the forge already told it: ready, CI running, out of date, CI failed, blocked
+for a non-CI reason, merge conflicts, or draft. It also caches why the CI
+watch settled and why the last pending merge stopped. The opt-in `/board`
+task board reads only that cache, the pending merges and the task queue, with
+no forge call per refresh. Its `Needs you:` line lists only the reviews that
+cannot progress without the human, each as `#N <short reason>`:
+
+- `ready, say merge #N` or `out of date, say merge #N`: nothing will merge it.
+  For example, its task timed out, failed or was stopped, said
+  `--merge=never` or published several PRs, or PR auto-merge is off. A merge
+  request updates an out-of-date review first.
+- `CI red`, `CI red, fixes used up` or `CI fails on base too`.
+- `merge conflict` or `draft`, even while CI still runs.
+- `blocked, not by CI (review threads?)`: green, but branch protection blocks
+  it, for example because review threads are unresolved. The forge's merge
+  state does not say which rule blocks it.
+- `merge timed out, say merge #N`, `new commits pushed, say merge #N`,
+  `branch update failed` (after 3 failed updates) or
+  `out of date, can't update`: its pending merge stopped.
+- `<repository>#N ready, your call` for a review on another repository, which
+  is never merged automatically.
+
+Reviews still progressing on their own are left out: CI running, a CI watch
+re-running jobs or waiting for its fix task, and pending merges, which stay in
+the board's `Merging` section. The line is ordered by repository (Enoch's own
+first), then number. It holds up to five reviews, else four and `+N more`.
+On a crowded board it shrinks to short reasons, then two reviews, then a
+count, before any task item is hidden. It is absent when nothing needs the
+human and carries no times, so the board is edited only when what needs the
+human changes. `/pr` still lists every open review.
+
 Ordinary queued tasks require `runtime.execute`, `vcs.inspect`,
 `vcs.authoritative`, `vcs.workspace`, `vcs.capture`, and `forge.review`.
 Enoch verifies those grants and the required repository features before
