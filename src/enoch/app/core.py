@@ -415,6 +415,12 @@ from enoch.app.restarts import (
     restart_usage,
     shutdown_interrupted,
 )
+from enoch.app.sessions import (
+    ConversationSessions,
+    format_session_status,
+    session_rotation_settings,
+    session_usage,
+)
 from enoch.commands import (
     CoreCommand,
     action_lock_message as _format_action_lock_message,
@@ -815,6 +821,12 @@ class EnochApplication:
         self._contextualized_sessions: set[str] = set()
         self._instructed_sessions: set[str] = set()
         self._session_memory_ids: dict[str, set[str]] = {}
+        # Durable per-chat session generations; rotation happens only between
+        # human requests (see _rotate_conversation_session_if_due).
+        self.conversation_sessions = ConversationSessions(
+            self.root,
+            record_event=lambda event, **kwargs: _record_system_event(event, self.root, **kwargs),
+        )
         self._task_worker: threading.Thread | None = None
         self._task_worker_lock = threading.Lock()
         self._direct_workers: dict[int, threading.Thread] = {}
@@ -1140,6 +1152,10 @@ class EnochApplication:
             # A new message from the human pushes the task board up the chat.
             # Retried attempts of the same event are not counted again.
             self._count_task_board_message(chat_id)
+            # The only point where the conversation session may rotate: before
+            # a new human request, never inside its action loop, reply turn or
+            # snapshot call, and never on a retried attempt of the same request.
+            self._rotate_conversation_session_if_due(chat_id)
 
         event_token = _CURRENT_EVENT_KEY.set(receipt.key)
         thread_token = _CURRENT_THREAD_ID.set(event.thread_id)
@@ -1513,12 +1529,47 @@ class EnochApplication:
                 argument, self.root, runtime=self.runtime, prefix=self.command_prefix,
             ),
             "usage": lambda: self._usage_command(argument),
+            "session": lambda: self._session_command(chat_id, argument),
             "doctor": self._doctor,
             "worktree": lambda: self._worktree(chat_id, argument),
             "pr": lambda: self._pr(chat_id, argument),
             "update": lambda: self._update_from_chat(chat_id, argument),
             "restart": lambda: self._restart_from_chat(argument),
         }
+
+    def _session_status(self, chat_id: ConversationId, *, detailed: bool = False) -> str:
+        return format_session_status(
+            self.conversation_sessions.session(self._chat_session_base(chat_id)),
+            session_rotation_settings(self.root),
+            prefix=self.command_prefix,
+            detailed=detailed,
+        )
+
+    def _session_command(self, chat_id: ConversationId, argument: str) -> str:
+        """``/session`` shows the conversation session; ``/session new`` asks for a fresh one.
+
+        A fresh session is only requested here. It starts before the next
+        human message, so a model that runs this as an action never rotates
+        the session in the middle of its own request.
+        """
+
+        choice = argument.strip().lower()
+        if not choice:
+            return self._session_status(chat_id, detailed=True)
+        if choice != "new":
+            return session_usage(self.command_prefix)
+        if self.conversation_sessions.request_rotation(self._chat_session_base(chat_id)) is None:
+            return (
+                f"{self.display_name} could not record the request for a fresh session; "
+                "the current session continues."
+            )
+        return "\n\n".join([
+            (
+                f"{self.display_name} will start a fresh conversation session with your next message. "
+                "The latest messages carry over as data; durable facts stay in long-term memory."
+            ),
+            self._session_status(chat_id),
+        ])
 
     def _usage_command(self, argument: str) -> str:
         """Read-only ``/usage [today|7d]`` report from the private usage ledger."""
@@ -1991,9 +2042,44 @@ class EnochApplication:
             schedules=self._extension_schedules(extension),
         )
 
-    def _session_key(self, chat_id: ConversationId) -> str:
+    def _chat_session_base(self, chat_id: ConversationId) -> str:
+        """Stable ``<provider>:<chat_id>``; task and direct-work keys build on it."""
+
         provider = _chat_provider_name(self.client)
         return f"{provider}:{chat_id}"
+
+    def _session_key(self, chat_id: ConversationId) -> str:
+        """The chat's current conversation session: ``<provider>:<chat_id>:<generation>``."""
+
+        return self.conversation_sessions.key(self._chat_session_base(chat_id), chat_id)
+
+    def _rotate_conversation_session_if_due(self, chat_id: ConversationId) -> None:
+        """Start the chat's next session generation when due; never raises.
+
+        Call only before a new human request starts. On any failure the
+        current session is kept; the session store records the failure once.
+        """
+
+        try:
+            rotation = self.conversation_sessions.rotate_if_due(
+                self._chat_session_base(chat_id),
+                session_rotation_settings(self.root),
+            )
+        except Exception:  # noqa: BLE001 - rotation must never break the chat loop
+            return
+        if rotation is None:
+            return
+        previous = rotation.previous.key
+        self._contextualized_sessions.discard(previous)
+        self._instructed_sessions.discard(previous)
+        self._session_memory_ids.pop(previous, None)
+
+    def _note_conversation_turn(self, session_key: str, result: object) -> None:
+        """Count a turn made in a conversation session (conversation, snapshot or
+        read-only call) and record its input size; other keys are ignored."""
+
+        if self.conversation_sessions.is_conversation_key(session_key):
+            self.conversation_sessions.record_turn(session_key, _result_input_tokens(result))
 
     def _invoke_runtime_response(
         self,
@@ -2010,8 +2096,10 @@ class EnochApplication:
 
         A persistent session gets identity, selected memory and the command
         index once, and, when ``session_instructions`` is set, the full wrapper
-        instructions once; the runtime keeps both in its history. Later turns
-        with ``turn_memories`` get only memories ``memory_query`` newly makes
+        instructions once; the runtime keeps both in its history. The first
+        context turn of a new conversation session generation also gets a
+        compact carry-over of recent messages. Later turns with
+        ``turn_memories`` get only memories ``memory_query`` newly makes
         relevant. Delivery counts only after a successful response.
         """
 
@@ -2021,6 +2109,7 @@ class EnochApplication:
             session_instructions and bool(session_key) and session_key not in self._instructed_sessions
         )
         shown_memory_ids: tuple[str, ...] = ()
+        carry_over: str | None = None
         if needs_context or needs_instructions:
             # Context belongs to a real request, never a standalone startup model turn.
             parts = []
@@ -2033,8 +2122,13 @@ class EnochApplication:
                 )
                 shown_memory_ids = memory.memory_ids
                 parts.extend([startup_context_note(memory.text), self._conversation_command_reference()])
+                carry_over = self.conversation_sessions.carry_over(
+                    session_key, assistant=self.display_name,
+                )
             if needs_instructions:
                 parts.append(conversation_session_instructions(command_prefix=self.command_prefix))
+            if carry_over:
+                parts.append(carry_over)
             prompt = "\n\n".join([*parts, "Current request:", prompt])
         elif turn_memories and session_key:
             memory = self._turn_memory_context(session_key, memory_query)
@@ -2062,6 +2156,9 @@ class EnochApplication:
             self._session_memory_ids.setdefault(session_key, set()).update(shown_memory_ids)
         if needs_instructions:
             self._instructed_sessions.add(session_key)
+        if carry_over is not None:
+            self.conversation_sessions.mark_carry_over_delivered(session_key)
+        self._note_conversation_turn(session_key, result)
         self._record_runtime_usage(result, usage_category)
         self._capture_runtime_output(result)
         return result
@@ -2237,6 +2334,9 @@ class EnochApplication:
         pending = self._pending_session_syncs
         self._pending_session_syncs = []
         for chat_id, note in pending:
+            # The key is resolved at flush time, so a sync always goes to the
+            # current generation. A sync is not a conversation turn: it never
+            # changes the turn count, last input size or idle clock.
             _sync_session_activity(
                 self.identity,
                 self.root,
@@ -2569,7 +2669,7 @@ class EnochApplication:
             return f"{self.display_name} could not create a task id for this {self.command_prefix}do job."
         context = direct_task.context
         if not session_key:
-            session_key = f"{self._session_key(chat_id)}:do:{direct_task.id}"
+            session_key = f"{self._chat_session_base(chat_id)}:do:{direct_task.id}"
         if self._compact_task_messages():
             status_text = _format_compact_task_start(
                 direct_task.id, request, direct_task.merge_policy
@@ -2892,7 +2992,7 @@ class EnochApplication:
         self._run_action_job(
             job,
             command="/do",
-            session_key=session_key or f"{self._session_key(job.chat_id)}:do:{job.id}",
+            session_key=session_key or f"{self._chat_session_base(job.chat_id)}:do:{job.id}",
             start_update=f"Starting direct task #{job.id}.",
             failure_prefix=f"{self.display_name} could not complete direct task #{job.id}",
         )
@@ -4019,6 +4119,7 @@ class EnochApplication:
         return "\n\n".join(
             [
                 status,
+                *([self._session_status(chat_id)] if chat_id is not None else []),
                 _task_status_message(
                     self.root,
                     task_status=self.workflow.inspect(),
@@ -5909,7 +6010,7 @@ class EnochApplication:
         self._run_action_job(
             job,
             command="/task",
-            session_key=f"{self._session_key(job.chat_id)}:task:{job.id}",
+            session_key=f"{self._chat_session_base(job.chat_id)}:task:{job.id}",
             start_update=f"Starting queued task #{job.id}.",
             failure_prefix=f"{self.display_name} could not complete queued task #{job.id}",
         )
@@ -8907,6 +9008,17 @@ def _load_task_status_messages(workflow: WorkflowEngine) -> dict[int, MessageId]
     if status.running is not None:
         jobs.append(status.running)
     return {job.id: job.status_message_id for job in jobs if job.status_message_id is not None}
+
+
+def _result_input_tokens(result: object) -> int:
+    """Input tokens of one runtime result, as the usage ledger records them."""
+
+    usage = getattr(result, "usage", None)
+    value = usage.get("input_tokens") if isinstance(usage, dict) else getattr(usage, "input_tokens", 0)
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 def _sync_session_activity(

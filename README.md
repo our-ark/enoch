@@ -322,6 +322,25 @@ id; it is marked superseded, kept on disk, and no longer sent. The
 `memory.conversation_recent_count` (3), and `memory.conversation_turn_max_chars`
 (1500) values in `.enoch/config.yaml` tune the selection.
 
+The conversation's runtime session does not grow without bound. Its key is
+`<provider>:<chat id>:<generation>`, and the generation counter lives in private
+state, so it survives restarts. Enoch starts the next generation only before a
+new human message, never inside one message's action loop, post-action reply
+turn, or task-context snapshot call. It does so when the previous turn's
+recorded input exceeded `/config session-tokens` (default 150k, 50k to 2M), when
+the conversation was idle longer than `/config session-idle` (default 6h, 10m to
+7d), or after `/session new`. To avoid churn, a size rotation waits until the
+session has 4 turns, unless the last turn was over twice the threshold. The new
+session gets identity, memory, the command index, and the full instructions
+again. Its first turn also gets a carry-over of up to 7,000 characters: the
+latest human messages and the replies they were sent, read from the
+conversation log without a model call and labelled as data, not authorization.
+Runtime tool output never reaches that log. Durable facts live in long-term
+memory. Each rotation logs a `conversation_session_rotated` system event with
+the reason and sizes only. `/status` and `/session` show the session's
+generation, turn count, and last turn's input size. Task and direct-work
+sessions keep their own `<provider>:<chat id>:task:<id>` and `:do:<id>` keys.
+
 While the daemon runs, it also checks quota once a minute and sends a warning
 to its configured owner conversation at 10%, 5%, and 1% remaining. Each warning
 includes the affected window, actual remaining percentage, reset time, and

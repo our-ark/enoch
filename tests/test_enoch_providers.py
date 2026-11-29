@@ -1211,7 +1211,7 @@ exit 2
         self.assertEqual(chat.acks, [("room-1", "message-1")])
         self.assertEqual(chat.sent, [("room-1", "Hello from a plugin runtime.")])
         self.assertEqual(runtime.reset_count, 1)
-        self.assertEqual(runtime.messages[0][2]["session_key"], "test-chat:room-1")
+        self.assertEqual(runtime.messages[0][2]["session_key"], "test-chat:room-1:1")
 
     def test_application_passes_typed_execution_to_new_runtime(self) -> None:
         class TypedRuntime(_Runtime):
@@ -1246,7 +1246,7 @@ exit 2
 
         self.assertIsNotNone(runtime.execution)
         self.assertRegex(runtime.execution.request_id, r"^conversation:[0-9a-f]{64}$")
-        self.assertEqual(runtime.execution.session_key, "test-chat:room-1")
+        self.assertEqual(runtime.execution.session_key, "test-chat:room-1:1")
         self.assertEqual(chat.sent[-1][1], "Hello from a typed runtime.")
 
     def test_custom_chat_provider_persists_opaque_cursor(self) -> None:

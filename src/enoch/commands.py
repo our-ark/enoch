@@ -11,6 +11,13 @@ from enoch.brain import (
     model_summary,
 )
 from enoch.app.restarts import restart_usage
+from enoch.app.sessions import (
+    format_session_rotation,
+    session_config_command,
+    session_config_usage,
+    session_rotation_settings,
+    session_usage,
+)
 from enoch.command_surface import lineage_usage
 from enoch.config import read_section, write_section_value
 from enoch.agent_identity import AgentIdentityError, load_active_agent_identity
@@ -507,6 +514,8 @@ def config_command(
                 ),
             ]
         )
+    if setting in {"session-tokens", "session-idle"}:
+        return session_config_command(setting, parts[2:], root, prefix=prefix)
     return config_usage(prefix=prefix)
 
 
@@ -527,6 +536,7 @@ def config_status(
         f"- PR auto-merge: {pr_auto_merge_status(root)}",
         f"- Auto-update after merge: {auto_update_status(root)}",
         f"- Task board re-post: {format_board_repost(board_repost_settings(root))}",
+        f"- Conversation session: {format_session_rotation(session_rotation_settings(root))}",
         f"- Profile: {active_profile_name or _selected_profile_name(root)}",
         f"- Providers: {_provider_summary(root)}",
         "",
@@ -554,6 +564,10 @@ def config_status(
             (
                 f"Set task board re-posting with {prefix}board repost <interval> <count> "
                 f"or {prefix}board repost off."
+            ),
+            (
+                f"Set conversation session rotation with {command} session-tokens <count> or "
+                f"{command} session-idle <duration> (or default); {prefix}session shows the session."
             ),
         ]
     )
@@ -783,6 +797,8 @@ def config_usage(prefix: str = "/") -> str:
             f"{command} task-timeout - show the task timeout",
             f"{command} task-timeout <duration> - set a timeout between 1m and 2h",
             f"{command} task-timeout default - restore the 10m default",
+            f"{command} session-tokens - show when the conversation session is rotated",
+            session_config_usage(prefix),
         ]
     )
 
@@ -1309,6 +1325,14 @@ CORE_COMMANDS = (
         "show runtime token usage by category and task", token_usage_help,
     ),
     CoreCommand(
+        "session", "session", "Common", "[new]",
+        "show the conversation session's size, or start a fresh one", session_usage,
+        index=(
+            "[new] - show the conversation session's turns and last turn input size, or start a "
+            "fresh session with the next message"
+        ),
+    ),
+    CoreCommand(
         "do", "do", "Work", "<request>", "run work now instead of queueing it", _do_usage,
         index="[--merge=auto|never] <request> - run work now instead of queueing it",
     ),
@@ -1419,7 +1443,7 @@ CORE_COMMANDS = (
         config_usage,
         index=(
             "[profiles | profile | providers | provider | runtime | model | reasoning-effort | "
-            "task-timeout ...] - show or update local system settings"
+            "task-timeout | session-tokens | session-idle ...] - show or update local system settings"
         ),
     ),
     CoreCommand("doctor", "doctor", "System", "", "run local health checks"),
