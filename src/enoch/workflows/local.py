@@ -43,6 +43,8 @@ from enoch.tasks.queue import (
     resume_paused_tasks,
     retry_failed_task,
     retry_running_task,
+    record_task_review_outcome,
+    settle_task_dependencies,
     task_queue_status,
     task_result_has_review,
     task_worker_is_active,
@@ -55,6 +57,7 @@ from enoch.tasks.queue import (
     apply_completion_decision,
 )
 from enoch.tasks.completion import CompletionGate, CompletionHook, CompletionDecision, gate_time, invoke_completion_hook
+from enoch.tasks.dependencies import DependencySettlement
 from enoch.tasks.recovery import ExtensionRecoveryHook, ExtensionRecoverySnapshot, invoke_recovery_hook
 from enoch.tasks.payloads import ExtensionArtifactReference, JsonValue
 from enoch.workflows.contracts import (
@@ -64,6 +67,7 @@ from enoch.workflows.contracts import (
     WORKFLOW_FEATURE_STRUCTURED_METADATA,
     WORKFLOW_FEATURE_EXTENSION_RECOVERY,
     WORKFLOW_FEATURE_COMPLETION_GATES,
+    WORKFLOW_FEATURE_TASK_DEPENDENCIES,
     EnqueueMode,
     FinalTaskStatus,
 )
@@ -80,6 +84,7 @@ class LocalWorkflowEngine:
             WORKFLOW_FEATURE_STRUCTURED_METADATA,
             WORKFLOW_FEATURE_EXTENSION_RECOVERY,
             WORKFLOW_FEATURE_COMPLETION_GATES,
+            WORKFLOW_FEATURE_TASK_DEPENDENCIES,
         }
     )
 
@@ -195,6 +200,7 @@ class LocalWorkflowEngine:
         extension_artifact_refs: tuple[ExtensionArtifactReference, ...] = (),
         execution_lane: str = "",
         merge_policy: str = "",
+        depends_on: int | None = None,
     ) -> TaskJob:
         function = {
             "queued": enqueue_task,
@@ -203,6 +209,8 @@ class LocalWorkflowEngine:
         }.get(mode)
         if function is None:
             raise ValueError(f"Unknown workflow enqueue mode {mode!r}.")
+        if depends_on is not None and mode != "queued":
+            raise ValueError("Only queued tasks can wait for an earlier task.")
         resolved_source = source or (
             "task" if mode == "queued" else "chat-task"
         )
@@ -237,7 +245,16 @@ class LocalWorkflowEngine:
                 extension_artifact_refs=extension_artifact_refs,
                 execution_lane=execution_lane,
                 **({"merge_policy": merge_policy} if merge_policy else {}),
+                **({"depends_on": depends_on} if depends_on is not None else {}),
             )
+
+    def settle_dependencies(self) -> DependencySettlement:
+        with self._mutation():
+            return settle_task_dependencies(self.root)
+
+    def record_review_outcome(self, review_url: str, outcome: str) -> tuple[TaskJob, ...]:
+        with self._mutation():
+            return record_task_review_outcome(review_url, outcome, self.root)
 
     def start_next(
         self,

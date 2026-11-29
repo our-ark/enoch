@@ -1013,7 +1013,8 @@ def review_merge_rules(prefix: str = "/") -> str:
             (
                 "- A do or task request may start with --merge=auto (merge when ready, even when "
                 "auto-merge is off) or --merge=never (don't merge). Add one only when the human's "
-                "current message explicitly says so; other -- options are rejected."
+                "current message explicitly says so. A task request may also start with "
+                "--after=<task id> to wait for that task's PR to land; other -- options are rejected."
             ),
             (
                 "- Conflicts are never resolved automatically; conflicted, draft and closed reviews "
@@ -1050,13 +1051,15 @@ def pr_usage(prefix: str = "/") -> str:
                 "CI watched, but it is never merged automatically: merge it yourself or retry "
                 "the task to continue on it. "
                 "Per task, start a do or task request with --merge=never (don't merge) or "
-                "--merge=auto (merge when ready, even when off); other options are rejected."
+                "--merge=auto (merge when ready, even when off). A task request may also start "
+                "with --after=<task id> (see help task); other options are rejected."
             ),
             (
                 "While a task's PR has a pending merge, the next queued task waits for it to "
                 "land (CI fix tasks for it still run first). If the merge stops, is cancelled "
                 "or times out, you get one notice and the queue continues. A PR without a "
-                "pending merge never holds the queue."
+                "pending merge never holds the queue. A task queued with --after=<id> instead "
+                "pauses for you when task <id>'s PR does not land."
             ),
             "A specific review target is required. Natural-language requests resolve it from the conversation and inspect its current state before acting.",
             (
@@ -1171,8 +1174,18 @@ def _task_usage(prefix: str) -> str:
                 f"{command} --merge=auto|never <request> - merge this task's PR when it is "
                 f"ready, or never, regardless of {prefix}pr auto-merge (also for {prefix}do)"
             ),
+            (
+                f"{command} --after=<id> <request> - start only after task <id> completed and "
+                "its PR landed (or it completed without a PR). If task <id> fails, times out or "
+                "is stopped, or its PR is closed, conflicts or its pending merge is cancelled, "
+                f"this task pauses and needs you: {command} resume <this id> runs it anyway, "
+                f"{command} cancel <this id> drops it. After {command} retry <id>, it waits for "
+                "the retry. Chain a series step by step with each receipt's task id. "
+                "Options combine: --merge=never --after=94 <request>"
+            ),
             f"{command} cancel <id> - cancel a queued background task",
-            f"{command} resume <id|all> - continue paused tasks with the same ids",
+            f"{command} resume <id|all> - continue paused tasks with the same ids "
+            "(all skips tasks paused after a failed step; resume those by id)",
             f"{command} retry <id> - retry a failed or cancelled task as a new linked task "
             "(it continues on a PR the task already opened)",
             (
@@ -1344,8 +1357,9 @@ CORE_COMMANDS = (
         "queue background work for Enoch",
         _task_usage,
         index=(
-            "[--merge=auto|never] <request> | cancel <id> | resume <id|all> | retry <id> | "
-            "show <id> - queue background work, or manage a task"
+            "[--merge=auto|never] [--after=<id>] <request> | cancel <id> | resume <id|all> | "
+            "retry <id> | show <id> - queue background work (--after: start once task <id>'s "
+            "PR landed), or manage a task"
         ),
     ),
     CoreCommand(

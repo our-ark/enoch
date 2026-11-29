@@ -223,9 +223,13 @@ def format_compact_task_start(task_id: int, request: str, merge_policy: str = ""
     return f"▶️ #{task_id} started: {short_request(request)}{suffix}"
 
 
-def format_compact_task_queued(task_id: int, *, retry_of: int | None = None) -> str:
+def format_compact_task_queued(
+    task_id: int, *, retry_of: int | None = None, after: int | None = None
+) -> str:
     if retry_of is not None:
         return f"Queued #{task_id} (retry of #{retry_of})."
+    if after is not None:
+        return f"Queued #{task_id} (after #{after})."
     return f"Queued #{task_id}."
 
 
@@ -273,17 +277,23 @@ def _short_reason(text: str) -> str:
     return short_request(text, COMPACT_REASON_LIMIT)
 
 
-def format_task_details(job: TaskJob, *, task_label: str = "Task") -> str:
+def format_task_details(job: TaskJob, *, task_label: str = "Task", dependency: str = "") -> str:
     """Read-only detail view for ``/task show <id>``.
 
     Includes the conversation context snapshot given to the worker so the
-    human can check the brief matches what they asked for.
+    human can check the brief matches what they asked for. ``dependency``
+    describes the task it waits for (``DependencyIndex.describe``).
     """
 
+    status = job.status
+    if job.dependency_blocked:
+        status = "paused (needs you: resume or cancel)"
     lines = [
         f"{task_label} #{job.id}",
-        f"Status: {job.status}",
+        f"Status: {status}",
     ]
+    if job.depends_on is not None:
+        lines.append(f"After: {dependency or f'#{job.depends_on}'}")
     if job.parent_task_id is not None:
         lines.append(f"Retry of: #{job.parent_task_id}")
     if job.completion_gate is not None:

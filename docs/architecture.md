@@ -129,7 +129,13 @@ confirmation; unresolved targets can still require clarification.
 
 The conversation loop feeds actual operation results back to the runtime and
 permits at most six actions per message. Accepted tasks and daemon restarts end
-the loop and retain their normal asynchronous lifecycle. Repository work runs
+the loop and retain their normal asynchronous lifecycle. After accepted work the
+runtime gets one reply turn without actions. The one exception is the next step
+of an ordered series the human approved: `task --after=<id>`, with the task id
+from the previous receipt (see [Task dependencies](workflows.md#task-dependencies)).
+So a series is queued in one message. Every `task` and `do` receipt the runtime
+reads names the task id, also when the human's receipt is a task status
+message. Repository work runs
 inside managed task workspaces, rather than granting the conversation runtime
 write access to the resident checkout. Commands remain available when runtime
 quota or authentication prevents conversational interpretation.

@@ -5,6 +5,7 @@ from enoch.workflows.contracts import (
     WORKFLOW_FEATURE_STRUCTURED_METADATA,
     WORKFLOW_FEATURE_EXTENSION_RECOVERY,
     WORKFLOW_FEATURE_COMPLETION_GATES,
+    WORKFLOW_FEATURE_TASK_DEPENDENCIES,
     CompletionGateWorkflow,
     EnqueueMode,
     FinalTaskStatus,
@@ -12,6 +13,7 @@ from enoch.workflows.contracts import (
     WorkflowEngineError,
     EndedTaskReviewWorkflow,
     ExtensionRecoveryWorkflow,
+    TaskDependencyWorkflow,
     validate_workflow_engine,
     workflow_features,
 )
@@ -30,6 +32,7 @@ __all__ = [
     "WORKFLOW_FEATURE_STRUCTURED_METADATA",
     "WORKFLOW_FEATURE_EXTENSION_RECOVERY",
     "WORKFLOW_FEATURE_COMPLETION_GATES",
+    "WORKFLOW_FEATURE_TASK_DEPENDENCIES",
     "CompletionGateWorkflow",
     "EnqueueMode",
     "FinalTaskStatus",
@@ -41,6 +44,7 @@ __all__ = [
     "WorkflowEngineError",
     "EndedTaskReviewWorkflow",
     "ExtensionRecoveryWorkflow",
+    "TaskDependencyWorkflow",
     "validate_workflow_engine",
     "workflow_features",
 ]

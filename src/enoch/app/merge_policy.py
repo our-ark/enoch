@@ -1,11 +1,17 @@
-"""Per-task merge overrides for the "land before next" PR policy.
+"""Request options of ``do`` and ``task``: per-task merge overrides and ``--after``.
 
-The human sets the global policy with ``/pr auto-merge on|off`` (default off).
-One request can override it with a documented argument prefix that the ``do``
-and ``task`` handlers parse and strip before the request is queued:
+The human sets the global merge policy with ``/pr auto-merge on|off`` (default
+off). One request can override it with a documented argument prefix that the
+``do`` and ``task`` handlers parse and strip before the request is queued:
 
 ``--merge=auto``   merge this task's review when it is ready, even when off
 ``--merge=never``  never auto-merge this task's review, even when on
+
+A ``task`` request may also wait for one earlier task (``/do`` refuses it,
+since it runs work now):
+
+``--after=<id>``   start only after task <id> completed and its PR landed;
+                   pause for the human if it did not (enoch.tasks.dependencies)
 
 Every leading token that starts with ``--`` is an option and must have the
 form ``--<key>=<value>``. Options are validated strictly against an
@@ -13,10 +19,10 @@ allowlist: a malformed token, an unknown key, an unknown value, or a repeated
 key rejects the whole request instead of being guessed at. Text after the
 options is the request, unchanged.
 
-The override is recorded on the task (``TaskJob.merge_policy``). It comes only
-from the human's own words: the conversation agent adds the prefix only when
-the human explicitly says so, and a typed ``/do`` or ``/task`` carries it
-verbatim.
+The merge override is recorded on the task (``TaskJob.merge_policy``) and the
+dependency as ``TaskJob.depends_on``. The merge override comes only from the
+human's own words: the conversation agent adds the prefix only when the human
+explicitly says so, and a typed ``/do`` or ``/task`` carries it verbatim.
 """
 
 from __future__ import annotations
@@ -30,7 +36,11 @@ MERGE_NEVER = "never"
 MERGE_POLICIES = frozenset({MERGE_AUTO, MERGE_NEVER})
 # Allowed request options and their allowed values.
 REQUEST_OPTIONS: dict[str, frozenset[str]] = {"merge": MERGE_POLICIES}
+# Request options whose value is a task id (``--after=94`` or ``--after=#94``).
+TASK_ID_OPTIONS = frozenset({"after"})
+ALLOWED_OPTIONS_TEXT = "--merge=auto|never, --after=<task id>"
 _OPTION = re.compile(r"--(?P<key>[A-Za-z][A-Za-z0-9_-]*)=(?P<value>\S*)")
+_TASK_ID = re.compile(r"#?(?P<id>[1-9][0-9]*)")
 _LABELS = {MERGE_AUTO: "merge when ready", MERGE_NEVER: "no merge"}
 
 
@@ -42,6 +52,8 @@ class RequestOptionError(ValueError):
 class RequestOptions:
     request: str
     merge: str = ""
+    # The earlier task this one waits for (``--after=<id>``), or None.
+    after: int | None = None
 
 
 def split_request_options(argument: str) -> RequestOptions:
@@ -54,26 +66,37 @@ def split_request_options(argument: str) -> RequestOptions:
         match = _OPTION.fullmatch(token)
         if match is None:
             raise RequestOptionError(
-                f"Could not read request option {token!r}. Use --merge=auto or --merge=never."
+                f"Could not read request option {token!r}. Use {ALLOWED_OPTIONS_TEXT}."
             )
         key = match.group("key").lower()
         value = match.group("value").lower()
-        allowed = REQUEST_OPTIONS.get(key)
-        if allowed is None:
-            raise RequestOptionError(
-                f"Unknown request option --{key}. Allowed: "
-                + ", ".join(f"--{name}={'|'.join(sorted(choices))}" for name, choices in REQUEST_OPTIONS.items())
-                + "."
-            )
-        if value not in allowed:
-            raise RequestOptionError(
-                f"--{key} must be one of: {', '.join(sorted(allowed))}."
-            )
+        if key in TASK_ID_OPTIONS:
+            task_id = _TASK_ID.fullmatch(value)
+            if task_id is None:
+                raise RequestOptionError(
+                    f"--{key} must be a task id, for example --{key}=94."
+                )
+            value = task_id.group("id")
+        else:
+            allowed = REQUEST_OPTIONS.get(key)
+            if allowed is None:
+                raise RequestOptionError(
+                    f"Unknown request option --{key}. Allowed: {ALLOWED_OPTIONS_TEXT}."
+                )
+            if value not in allowed:
+                raise RequestOptionError(
+                    f"--{key} must be one of: {', '.join(sorted(allowed))}."
+                )
         if key in values:
             raise RequestOptionError(f"--{key} was given more than once.")
         values[key] = value
         rest = remainder.strip()
-    return RequestOptions(request=rest, merge=values.get("merge", ""))
+    after = values.get("after")
+    return RequestOptions(
+        request=rest,
+        merge=values.get("merge", ""),
+        after=int(after) if after else None,
+    )
 
 
 def _first_token(text: str) -> tuple[str, str]:

@@ -19,7 +19,10 @@ ACTION_END = "[/ENOCH_ACTION]"
 MAX_ACTIONS = 6
 REPLY_AFTER_WORK = (
     "The work was accepted (receipt below). Now write your reply to the human: "
-    "answer any question they asked and say briefly what was queued. Emit no action."
+    "answer any question they asked and say briefly what was queued. Emit no action, with one "
+    "exception: when the human approved an ordered series of steps and some are not queued yet, "
+    "emit only the task action for the next step with --after=<task id from the receipt> instead "
+    "of replying."
 )
 
 
@@ -129,11 +132,17 @@ def run_conversation(
     persist: Callable,
     finalize: Callable[[str], str] = lambda reply: reply,
     record_event: Callable[[str, dict], None] = lambda event, details: None,
+    chains_work: Callable[[ConversationAction], bool] = lambda action: False,
 ) -> str:
     """Only model-issued actions execute; observations are passed back as data.
 
     A persisted running action has an uncertain outcome after a crash. Stop and
     report it instead of repeating an operation that may have already succeeded.
+
+    After accepted work the next turn is a reply that takes no action, except
+    one ``chains_work`` accepts (queuing the next step of an ordered series,
+    ``task --after=<id>``); that runs like any action, within ``MAX_ACTIONS``,
+    and the turn after it is a reply turn again.
     """
     observations: list[dict[str, str]] = []
     replying = False
@@ -158,22 +167,26 @@ def run_conversation(
             step = journal.read()[index]
         else:
             step = steps[index]
-        if replying:
+        chained = _chained_action(step["reply"], chains_work) if replying else None
+        if replying and (chained is None or index == MAX_ACTIONS):
             return _final_reply(journal, index, step, observations, persist, finalize, record_event)
         if step["state"] == "running":
             return _receipts(observations, "An action was interrupted before its result was recorded. "
                              "It may have completed. Check its current state before retrying; "
                              "I have not repeated it.")
-        try:
-            action = parse_action(step["reply"])
-        except ValueError as error:
-            observations.append({"action": "invalid", "result": str(error)})
-            continue
-        if action is None:
-            # Retain real receipts even if the model gives a misleading summary.
-            return _receipts(observations, finalize(step["reply"]))
-        if index == MAX_ACTIONS:
-            break
+        if chained is not None:
+            action = chained
+        else:
+            try:
+                action = parse_action(step["reply"])
+            except ValueError as error:
+                observations.append({"action": "invalid", "result": str(error)})
+                continue
+            if action is None:
+                # Retain real receipts even if the model gives a misleading summary.
+                return _receipts(observations, finalize(step["reply"]))
+            if index == MAX_ACTIONS:
+                break
         if step["state"] != "done":
             persist(journal.update, index, state="running")
             result = execute(action, index)
@@ -188,6 +201,16 @@ def run_conversation(
                 return _receipts(observations)
             replying = True
     return _receipts(observations, "Reached the action limit for this message. Remaining work has not been executed.")
+
+
+def _chained_action(reply: str, chains_work: Callable[[ConversationAction], bool]) -> ConversationAction | None:
+    """The one action a reply turn may take: the next step of a series, else None."""
+
+    try:
+        action = parse_action(reply)
+    except ValueError:
+        return None
+    return action if action is not None and chains_work(action) else None
 
 
 def _respond(respond: Callable[[str], str], feedback: str, index: int, replying: bool,

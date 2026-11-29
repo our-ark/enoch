@@ -40,6 +40,13 @@ until it lands. When it stops, is cancelled or times out instead, its one
 notice also says the queue continues. A pending merge whose forge cannot be
 checked still stops after ``max_wait``, so no review holds the queue forever.
 
+Task dependencies: how a review ended is reported once through
+``review_outcome`` (url, outcome): ``landed``, ``closed``, ``conflicts``,
+``merge-cancelled``, why its pending merge stopped, or "" when it is asked to
+merge again. The task queue records it on the task that published the review,
+so a task that waits for that task (``/task --after``) runs or pauses without
+any extra forge polling.
+
 This module is provider-agnostic: it uses the review provider's optional
 ``forge.check-status``, ``forge.update-branch`` and ``forge.ci-repair``
 operations. Forges without check-status keep today's behavior, where reviews
@@ -116,8 +123,10 @@ BOARD_DRAFT = "draft"  # marked as a draft
 BOARD_STATUSES = frozenset(
     {BOARD_READY, BOARD_CI, BOARD_BEHIND, BOARD_FAILED, BOARD_BLOCKED, BOARD_CONFLICTS, BOARD_DRAFT}
 )
+# Outcome of a review that landed, reported through ``review_outcome``.
+LANDED = "landed"
 # A pending merge that stops for this reason leaves nothing to track.
-_MERGE_GONE_REASONS = frozenset({"closed"})
+_MERGE_GONE_REASONS = frozenset({"closed", LANDED})
 # What a stopped pending merge already established about the review, so a
 # newly tracked review shows on the board before its first tracked check
 # (other reasons leave the status to that check).
@@ -366,6 +375,8 @@ class PendingMergeController:
         after_land: Callable[["PendingMerge"], None] = lambda _entry: None,
         queue_fix: Callable[[ConversationId, str, str], int] | None = None,
         task_status: Callable[[int], str | None] = lambda _task_id: None,
+        # How a review ended (url, outcome), for task dependencies; never raises.
+        review_outcome: Callable[[str, str], None] = lambda _url, _outcome: None,
         now: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         interval_seconds: float = PENDING_MERGE_CHECK_INTERVAL_SECONDS,
@@ -386,6 +397,7 @@ class PendingMergeController:
         # (chat_id, request, idempotency_key) -> task id.
         self._queue_fix = queue_fix
         self._task_status = task_status
+        self._review_outcome = review_outcome
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._monotonic = monotonic
         self.interval_seconds = interval_seconds
@@ -528,6 +540,7 @@ class PendingMergeController:
         if outcome.entry is None:
             if self._remove(entry):
                 self._note_merge_stopped(entry, outcome.reason)
+                self._report_outcome(entry.url, outcome.reason)
             return MergePlan("reply", outcome.notice)
         self._store(outcome.entry, replace_requested_at=entry.requested_at)
         if outcome.notice:
@@ -573,6 +586,7 @@ class PendingMergeController:
             "pending_merge_cancelled",
             details=_details(target, reason="cancelled by request"),
         )
+        self._report_outcome(target.url, "merge-cancelled")
         message = (
             f"Cancelled the pending merge for {target.label}. "
             "It will not be merged automatically."
@@ -876,6 +890,7 @@ class PendingMergeController:
             if not self._remove(entry):
                 return  # refreshed or cancelled meanwhile
             self._note_merge_stopped(entry, outcome.reason)
+            self._report_outcome(entry.url, outcome.reason)
         elif outcome.entry != entry and not self._store(
             outcome.entry, replace_requested_at=entry.requested_at
         ):
@@ -912,6 +927,7 @@ class PendingMergeController:
                 f"✅ #{number} was already merged{_fix_suffix(entry.repair)}.",
                 "already-merged",
                 [("pending_merge_already_merged", "ok", _details(entry))],
+                reason=LANDED,
             )
         if current.state != "open":
             return _done(entry, f"⏹ Not merging #{number}: it was {current.state}.", "closed")
@@ -1083,6 +1099,7 @@ class PendingMergeController:
                     _details(entry, head=head, fix_tasks=list(entry.repair.task_ids)),
                 )
             ],
+            reason=LANDED,
         )
 
     # CI repair -------------------------------------------------------------
@@ -1336,8 +1353,13 @@ class PendingMergeController:
         if outcome.entry is None:
             if not self._remove_watch(watch):
                 return
-        elif outcome.entry != watch and not self._store_watch(outcome.entry, watch.started_at):
-            return
+            # Landed or closed (or no longer tracked) without a merge request.
+            self._report_outcome(watch.url, outcome.reason)
+        elif outcome.entry != watch:
+            if not self._store_watch(outcome.entry, watch.started_at):
+                return
+            if outcome.entry.board_status == BOARD_CONFLICTS and watch.board_status != BOARD_CONFLICTS:
+                self._report_outcome(watch.url, "conflicts")
         if outcome.notice:
             self._notify(
                 watch.chat_id,
@@ -1745,6 +1767,8 @@ class PendingMergeController:
             "pending_merge_refreshed" if refreshed else "pending_merge_requested",
             details=_details(entry, head=head),
         )
+        if not refreshed:
+            self._report_outcome(entry.url, "")
         return entry
 
     def _store(self, entry: PendingMerge, *, replace_requested_at: str) -> bool:
@@ -1810,6 +1834,18 @@ class PendingMergeController:
                 return False
             save_pending_merges(kept, self.root)
             return True
+
+    def _report_outcome(self, url: str, outcome: str) -> None:
+        """Tell the task queue how a review ended; never raises."""
+
+        if not url:
+            return
+        try:
+            self._review_outcome(url, outcome)
+        except StaleDaemonEpoch:
+            raise
+        except Exception as error:  # noqa: BLE001 - review tracking must continue
+            self._report_error("review_outcome_failed", error)
 
     def _report_error(
         self,
