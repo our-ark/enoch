@@ -375,7 +375,7 @@ class ApplicationPauseAndResumeTests(unittest.TestCase):
         for target in (
             "enoch.app.core._sync_session_activity",
             "enoch.app.core.log_conversation_turn",
-            "enoch.app.core.log_system_event",
+            "enoch.app.updates.log_system_event",
             "enoch.app.activity.log_system_event",
             "enoch.app.core.ensure_long_term_memory",
         ):
