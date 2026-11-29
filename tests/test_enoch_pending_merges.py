@@ -733,7 +733,9 @@ class PendingMergeTests(unittest.TestCase):
 
     def test_watcher_records_system_events(self) -> None:
         forge = _Forge(merge_state="BEHIND")
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.updates._record_system_event", record
+        ):
             app = self._app(forge)
             app._pr("room-1", "merge 91")
             forge.set(merge_state_status="CLEAN", checks=(ReviewCheck("CI / test", "success"),))

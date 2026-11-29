@@ -103,6 +103,7 @@ from enoch.app.core import (
 )
 from enoch.application import ApplicationPresentation
 from enoch.app import core as telegram
+from enoch.app.updates import _record_direct_action
 from enoch.channel import (
     MAX_IMAGE_BYTES as MAX_TELEGRAM_IMAGE_BYTES,
     load_channel_lifecycle,
@@ -158,7 +159,7 @@ class EnochTelegramTests(unittest.TestCase):
         self._log_conversation_turn_patch = patch("enoch.app.core.log_conversation_turn")
         self.log_conversation_turn = self._log_conversation_turn_patch.start()
         self.addCleanup(self._log_conversation_turn_patch.stop)
-        self._log_system_event_patch = patch("enoch.app.core.log_system_event")
+        self._log_system_event_patch = patch("enoch.app.updates.log_system_event")
         self.log_system_event = self._log_system_event_patch.start()
         self.addCleanup(self._log_system_event_patch.stop)
         # Core's _record_system_event is activity.record_system_event, which
@@ -171,6 +172,13 @@ class EnochTelegramTests(unittest.TestCase):
         self._update_memory_patch = patch("enoch.app.core.ensure_long_term_memory")
         self.update_memory = self._update_memory_patch.start()
         self.addCleanup(self._update_memory_patch.stop)
+        # _record_direct_action, used by /update, lives in enoch.app.updates
+        # and resolves ensure_long_term_memory there.
+        self._updates_memory_patch = patch(
+            "enoch.app.updates.ensure_long_term_memory", self.update_memory
+        )
+        self._updates_memory_patch.start()
+        self.addCleanup(self._updates_memory_patch.stop)
 
     def _capture_direct_work_worker(self, bot: EnochApplication):
         started = []
@@ -4802,7 +4810,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("All tests passed.", client.sent[0][1])
 
     @patch("enoch.app.core._schedule_daemon_restart")
-    @patch("enoch.app.core.update_from_authoritative")
+    @patch("enoch.app.updates.update_from_authoritative")
     def test_update_uses_shared_updater_and_restarts_when_safe(
         self,
         update_from_authoritative: MagicMock,
@@ -4826,7 +4834,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Restarting now.", client.sent[0][1])
 
     @patch("enoch.app.core._schedule_daemon_restart")
-    @patch("enoch.app.core.update_from_authoritative")
+    @patch("enoch.app.updates.update_from_authoritative")
     def test_update_does_not_restart_when_shared_result_does_not_request_it(
         self,
         update_from_authoritative: MagicMock,
@@ -4855,7 +4863,7 @@ class EnochTelegramTests(unittest.TestCase):
         schedule_restart.assert_not_called()
         self.assertEqual(client.sent[0][1], expected_message)
 
-    @patch("enoch.app.core.update_from_authoritative")
+    @patch("enoch.app.updates.update_from_authoritative")
     def test_update_requires_locked_chat(self, update_from_authoritative: MagicMock) -> None:
         client = FakeTelegramClient(allowed_chat_id=None)
         bot = EnochApplication(load_identity(), ROOT, client)
@@ -5774,21 +5782,21 @@ class EnochTelegramTests(unittest.TestCase):
         refresh_repository.assert_called_once_with(ROOT)
         update_repository.assert_called_once_with(ROOT)
 
-    @patch("enoch.app.core.ensure_long_term_memory")
-    @patch("enoch.app.core.log_system_event", side_effect=OSError("disk full"))
+    @patch("enoch.app.updates.ensure_long_term_memory")
+    @patch("enoch.app.updates.log_system_event", side_effect=OSError("disk full"))
     def test_direct_action_system_log_failure_does_not_abort_workflow(
         self,
         _log_system_event: MagicMock,
         update_memory: MagicMock,
     ) -> None:
-        telegram._record_direct_action("push branch", "Pushed branch.", ROOT)
+        _record_direct_action("push branch", "Pushed branch.", ROOT)
 
         update_memory.assert_not_called()
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
     @patch("enoch.app.core._schedule_daemon_restart")
-    @patch("enoch.app.core.update_from_authoritative")
+    @patch("enoch.app.updates.update_from_authoritative")
     def test_restart_triggering_update_saves_offset_before_restart(
         self,
         update_from_authoritative: MagicMock,

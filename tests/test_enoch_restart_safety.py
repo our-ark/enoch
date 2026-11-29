@@ -86,10 +86,10 @@ class _AppTestCase(unittest.TestCase):
         for target in (
             "enoch.app.core._sync_session_activity",
             "enoch.app.core.log_conversation_turn",
-            "enoch.app.core.log_system_event",
+            "enoch.app.updates.log_system_event",
             "enoch.app.activity.log_system_event",
             "enoch.app.core.ensure_long_term_memory",
-            "enoch.app.core._record_direct_action",
+            "enoch.app.updates._record_direct_action",
         ):
             patcher = patch(target)
             patcher.start()
@@ -108,7 +108,7 @@ class _AppTestCase(unittest.TestCase):
         self.schedule_restart = restart.start()
         self.addCleanup(restart.stop)
         update = patch(
-            "enoch.app.core.update_from_authoritative",
+            "enoch.app.updates.update_from_authoritative",
             return_value=_update_result(),
         )
         self.update = update.start()
