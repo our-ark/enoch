@@ -310,6 +310,88 @@ per category, the top tasks by input tokens, and the average conversation turn.
 Each task's final message ends with a `Tokens: … in (…% cached) · … out` line,
 and the task board shows a rounded `Today:` line just above the quota line.
 
+`/usage` ends with a short **Human attention** section for the same period. One
+human should be able to run several specialist agents, so the bottleneck is the
+human's attention; the section shows whether work moves forward on its own:
+
+```text
+Human attention, last 7 days:
+- 7 PRs landed · 1.4 touches/PR (10 touches: 5 create, 3 merge, 2 nudge)
+- Waiting on you: 3h20m (paused tasks 2h, merge decisions 1h20m)
+- Idle before your next task: 5h10m (2 gaps)
+```
+
+- **PRs landed**: PRs published by Enoch tasks whose first landing record falls
+  in the period. Landings come from the merge records Enoch already writes to
+  its system log: `task_review_outcome_recorded` (outcome landed),
+  `pending_merge_landed`, `pending_merge_already_merged`, `ci_watch_stopped`
+  (reason landed), and an auto-merge that landed directly.
+- **Touches per PR**: distinct human touches attributable to those PRs before
+  they landed, divided by the PRs. A touch is attributable to a PR when it acts
+  on the task that published it (or an earlier attempt that task retried) or
+  on the PR itself. The counted types:
+  - `create`: the human created the task (a task `created` event whose actor
+    is the human: `/do`, `/task`, or a natural-language request);
+  - `approve`: the task came from approving proposed work (`/evolve approve`,
+    `/backlog promote`);
+  - `retry`: `/task retry` (the retry task's `created` event, or `retrying`);
+  - `resume`: `/task resume` (a `resumed` event by the human), for example of
+    a `--after` dependent paused after its earlier step failed;
+  - `cancel`: `/task cancel` or `/stop` (a `cancelled` event by the human);
+  - `merge`: `/pr merge` or `/pr cancel` for the PR, typed or run for a
+    natural-language request;
+  - `nudge`: a natural-language message that did none of the above, sent while
+    the PR's task was open (from its creation until the PR landed), such as
+    "still working?" or a steering note.
+
+  Everything one chat message does is one touch: a message that queues three
+  steps of a series costs one touch for three PRs. A touch that did several
+  things is listed under the first type above.
+- **Waiting on you**: time in the period when Enoch had work it could not move
+  forward until the human acted. Overlapping waits count once, under the first
+  of:
+  - `paused tasks`: from a task's `paused` event with trigger
+    `dependency-blocked` (a `--after` dependent whose earlier step failed or
+    whose PR did not land) or `extension-recovery-hold`, until its next task
+    event (resume, retry, cancel, or the dependency clearing on its own);
+  - `merge decisions`: a PR on the board's `Needs you` line that only needs the
+    human to say merge: ready, out of date, or a merge that timed out or saw
+    new commits;
+  - `other PRs`: any other PR on the `Needs you` line: CI red after Enoch's
+    fixes, a conflict, a draft, blocked by review threads, or a branch Enoch
+    could not update.
+- **Idle before your next task**, reported separately and not part of waiting:
+  stretches with no open task (none queued, running, paused, or awaiting
+  completion) that ended when the human created a task. Not every gap means
+  work was waiting; nights and days with nothing to do count too.
+
+Three facts had no record, so Enoch now writes them to a private ledger,
+`.enoch/attention/<date>.jsonl`, kept 35 days: when each human chat message
+arrived and was handled and whether it was a slash command; each `/pr merge`
+or `/pr cancel` with its PR id; and when a PR joined and left the board's
+`Needs you` line (open waits live in `.enoch/attention/open_waits.json`).
+Records hold event types, times, and task or PR ids, never message text.
+Everything else comes from task events, the task queue, and the system log.
+
+Known blind spots:
+
+- Message, merge-request, and `Needs you` records start with this version.
+  Earlier PRs show only the touches found in task events, and no PR waits.
+- A nudge is any natural-language message while the task was open, so an
+  unrelated question then counts. Discussion before the task was created does
+  not; only the message that created it does.
+- Read-only commands (`/queue`, `/board`, `/status`, `/usage`, `/pr` listing)
+  and settings (`/pr auto-merge`, `/config`) are not touches, though they take
+  attention too. Adding a backlog item is not a touch for the task it becomes.
+- PRs not published by an Enoch task, such as library re-pins, are left out of
+  touches per PR; their time on the `Needs you` line still counts as waiting.
+- The pending-merge watcher samples `Needs you` about once a minute, and a wait
+  keeps running while the daemon is down.
+- Failed tasks with no paused dependent, quota pauses, and running CI are not
+  waiting on you. An idle gap also includes time a PR spent merging.
+- A landing is timed when Enoch recorded it. A PR merged elsewhere that Enoch
+  was not watching, or merged before Enoch recorded landings, is not seen.
+
 Conversation turns stay small. Identity, a compact command index, and the full
 conversation instructions go to each runtime session once; every later turn
 carries only the message, any memories it newly makes relevant, and a one-line

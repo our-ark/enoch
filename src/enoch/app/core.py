@@ -15,6 +15,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from enoch.quota import quota_command, quota_provider_label, quota_snapshots
+from enoch.attention import attention_usage_section, record_human_message
 from enoch.config import read_section
 from enoch.usage_ledger import (
     CATEGORY_CI_FIX,
@@ -1090,6 +1091,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin, TaskDependenciesMixin):
         if receipt.completed:
             self._finish_chat_event(event, receipt)
             return
+        received_at = datetime.now(timezone.utc)
         if peer_alias is None and receipt.attempts == 1:
             # A new message from the human pushes the task board up the chat.
             # Retried attempts of the same event are not counted again.
@@ -1149,6 +1151,13 @@ class EnochApplication(ReviewsMixin, UpdatesMixin, TaskDependenciesMixin):
             _CURRENT_OUTPUT_ATTACHMENTS.reset(attachment_token)
             _CURRENT_EVENT_KEY.reset(event_token)
             _CURRENT_THREAD_ID.reset(thread_token)
+        if peer_alias is None:
+            # Human attention (enoch.attention): when it arrived and was handled, never its text.
+            record_human_message(
+                self.root,
+                received_at=received_at,
+                command=bool(_parse_chat_command(event.text)[0]),
+            )
         self._finish_chat_event(event, receipt)
 
     def _dispatch_chat_event(self, event: ChatEvent) -> tuple[str, str]:
@@ -1527,9 +1536,15 @@ class EnochApplication(ReviewsMixin, UpdatesMixin, TaskDependenciesMixin):
                 job = self.workflow.find(task_id)
                 if job is not None:
                     titles[task_id] = _short_request(job.text, 48)
-            return format_usage_report(report, label=label, task_titles=titles)
+            text = format_usage_report(report, label=label, task_titles=titles)
         except Exception as error:  # noqa: BLE001 - a report must never break the turn
-            return f"{self.display_name} could not read the usage ledger: {type(error).__name__}."
+            text = f"{self.display_name} could not read the usage ledger: {type(error).__name__}."
+        try:
+            task_status = self.workflow.inspect()
+        except Exception:  # noqa: BLE001 - the section degrades without the queue
+            task_status = None
+        attention = attention_usage_section(self.root, days=days, label=label, task_status=task_status)
+        return f"{text}\n\n{attention}"
 
     def _run_profile_command(
         self,
