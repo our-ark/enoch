@@ -421,6 +421,8 @@ def token_usage_help(prefix: str = "/") -> str:
         "Show runtime token usage recorded by this Enoch: totals per category",
         "(task, ci-fix, conversation, snapshot, evolve, other), the top tasks by",
         "input tokens, and the average conversation turn. Defaults to today.",
+        "A Human attention section follows: task PRs landed, human touches per PR,",
+        "time work waited on you, and idle gaps before your next task.",
         "Read-only: it reads the private usage ledger and makes no model or forge calls.",
         f"Use {prefix}quota for account limits and reset times.",
     ])

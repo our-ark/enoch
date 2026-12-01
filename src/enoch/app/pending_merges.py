@@ -872,6 +872,18 @@ class PendingMergeController:
             raise
         except Exception as error:  # noqa: BLE001 - never raise into run_once
             self._report_error("pending_merges_failed", error)
+        self._observe_attention()
+
+    def _observe_attention(self) -> None:
+        """Note which reviews need the human now, for ``/usage`` (enoch.attention). Never raises."""
+
+        try:
+            # Imported here: enoch.attention reads the board, which imports this module.
+            from enoch.attention import observe_review_waits
+
+            observe_review_waits(self.root, self.board_reviews(), now=self._now())
+        except Exception as error:  # noqa: BLE001 - accounting must never stop merges
+            self._report_error("attention_observe_failed", error)
 
     def _process_safely(self, entry: PendingMerge) -> None:
         try:

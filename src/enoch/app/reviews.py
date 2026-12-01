@@ -11,6 +11,7 @@ from datetime import datetime
 import re
 from urllib.parse import urlsplit
 
+from enoch.attention import record_merge_decision
 from enoch.channel import provider_label
 from enoch.app.activity import record_system_event as _record_system_event
 from enoch.app.epoch import StaleDaemonEpoch
@@ -100,6 +101,8 @@ class ReviewsMixin:
                 f"{self.display_name} will only {action} a review from her locked "
                 f"{provider_label(self.channel_name)} conversation."
             )
+        # Human attention (enoch.attention): a merge decision on this PR.
+        record_merge_decision(self.root, parts[1], cancel=parts[0].lower() == "cancel")
         if parts[0].lower() == "cancel":
             try:
                 return self.pending_merges.cancel(parts[1])
