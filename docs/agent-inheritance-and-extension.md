@@ -7,7 +7,8 @@ be derived from Enoch. One option is to inherit the full software body, which
 Genesis does today. The other is to extend a small seed through shared
 libraries and extension points. The document describes what the code supports
 today and proposes a direction. The maintainer leans toward the extension
-model, but no implementation decision has been made.
+model, but no implementation decision has been made. The role model in
+section 2 matches the one in the [strategy](strategy.md).
 
 ## 1. Problem: full-body inheritance behaves like a fork
 
@@ -51,45 +52,63 @@ Conclusion: true inheritance, meaning a fork of the whole body, should be a
 rare, deliberate, organization-level operation. An individual should not need
 it just to make an agent.
 
-## 2. Three roles
+## 2. Four roles
 
-Each role is defined by what it owns and maintains, not by skill or
-creativity.
+This document and the [strategy](strategy.md) use the same four roles and the
+same names: Agent Architect, Agent Creator, Agent Builder and Agent User. The
+short forms Architect, Creator, Builder and User refer to the same roles. Each
+role is defined by what it owns and maintains, not by skill or creativity.
 
-| Role | Shapes the agent through | Owns and maintains | Depends on |
+| Role | Shapes agents through | Owns and maintains | Depends on |
 | --- | --- | --- | --- |
-| AI user | memory, feedback, configuration and skills, without code | the instance's data | the agent as delivered |
-| AI builder | extensions and shared libraries on a seed's extension points | extensions, skills, domain libraries | the seed's contracts |
-| AI creator | forking or creating an agent body | a lineage: code, tests, contracts and the extension points it offers builders | upstream, if forked |
+| Agent Architect | designing the base architecture and the evolution system | the base architecture and the evolution system | — |
+| Agent Creator | founding and maintaining a seed body | a seed body and its lineage: code, tests, the extension contract it offers Builders, and its version history | the base architecture; upstream, if the seed was forked |
+| Agent Builder | profiles, extensions, skills and shared libraries on a seed's extension points | several specialist agents across domains: their profiles, extensions, skills and domain libraries | the seed's extension contract |
+| Agent User | memory, feedback, configuration and skills, without code | the instance's data | the agent as delivered |
 
+- **The Agent Architect** designs the base architecture and the evolution
+  system that seeds are built on. Very few people hold this role.
+- **The Agent Creator owns and maintains a seed body and its extension
+  contract, and serves Builders.** Founding a seed is founding a lineage;
+  "Creator" refers to that, not to being more creative. Under the extend
+  model, the lineage is mainly the seed's contract and version history, so
+  owning it means keeping the extension contract stable and seed upgrades
+  compatible for Builders, not producing descendants. Forking a body to make
+  a single specialist is not Creator work: making a specialist is Builder
+  work, done through extensions. The role is close to infrastructure
+  engineering and is usually held by a small team in each organization.
+- **The Agent Builder grows and manages several specialist agents** across
+  domains, each built on a seed through extensions rather than a body fork.
+  This is the core target role of the [strategy](strategy.md).
 - **Users are not passive.** A memory-bearing agent keeps changing as its
-  user gives feedback, corrects memory and adjusts configuration. This is
-  human-agent co-evolution, so the user role is "shaping an agent without
-  code", not just using it.
-- **"Creator" means founding and owning a lineage**, not being more creative.
-  It is rare and usually an organization-level role.
-- **Hierarchy.** Creators provide platforms for builders, and builders
-  provide agents for users. Each tier up has fewer people and more
-  responsibility.
+  User gives feedback, corrects memory and adjusts configuration. This is
+  human-agent co-evolution, so the Agent User role is "shaping an agent
+  without code", not just using it.
+- **Hierarchy.** Architects design the architecture that seeds are built on,
+  Creators provide seeds for Builders, and Builders provide agents for Users.
+  Each tier up has fewer people and more responsibility.
 - **Roles apply per agent, not per person.** The same person can be the
-  creator of one agent, a builder on another and a user of a third.
-- **Value flows back up.** User feedback and evidence go to builders. Generic
+  Creator of one seed, a Builder of specialists on another seed and a User of
+  a third agent.
+- **Value flows back up.** User feedback and evidence go to Builders. Generic
   extensions go back into the seed and the shared libraries through a
   contribute-back path, a reverse `/inherit`.
 
 This follows a progression from using AI, to building agents, to evolving the
 builder itself.
 
-The roles map onto tiers of variation:
+The Creator, Builder and User roles map onto tiers of variation. Architects
+work on the architecture that all tiers share.
 
 | Tier | Who | What varies |
 | --- | --- | --- |
-| instance | everyone | same body; memory, configuration and skills differ |
-| extension | most builders | seed as a dependency, plus extensions and libraries |
-| fork / true inheritance | organizations, rarely | a team owns the new lineage and keeps up with upstream |
+| instance | every Agent User | same body; memory, configuration and skills differ |
+| extension | Agent Builders | the seed as a dependency, plus profiles, extensions and libraries; specialists are made here |
+| fork / true inheritance | Agent Creators, rarely | a new seed; its team owns the new lineage and keeps up with upstream |
 
 In biological terms, most variation is phenotype (configuration, memory,
-skills). A new species, meaning a body fork, should be rare.
+skills), and a specialist built through extensions stays within its species.
+A new species, meaning a body fork, should be rare.
 
 ## 3. What inheritance means under the extend model
 
@@ -113,8 +132,8 @@ history of a copied body.
 states the principle "Treat code as body and repository history as lineage."
 Under the extend model most agents would not own a body repository. The
 principle could be reinterpreted (the body is the seed plus extensions, and
-the lineage is the dependency and contract history), kept for the creator tier
-only, or replaced. This document does not decide.
+the lineage is the dependency and contract history), kept for the Agent
+Creator tier only, or replaced. This document does not decide.
 
 ## 4. Current architecture
 
@@ -207,10 +226,10 @@ missing, incompatible or cyclic dependencies before polling starts.
 with deprecation windows. A deprecated version keeps working for a stated
 period and produces a warning instead of a startup failure.
 
-**Guidance.** Keep layering shallow: one or two levels, such as a builder's
-domain agent customized by an organization. Prefer flat composition, meaning
-several sibling extensions on one seed, over deep chains. Deep chains multiply
-version skew and make behavior hard to trace.
+**Guidance.** Keep layering shallow: one or two levels, such as an Agent
+Builder's domain agent customized by an organization. Prefer flat composition,
+meaning several sibling extensions on one seed, over deep chains. Deep chains
+multiply version skew and make behavior hard to trace.
 
 **Trade-offs.**
 
@@ -230,7 +249,8 @@ version skew and make behavior hard to trace.
 - Evolve the depth-2 descent check toward an extension-compatibility check, in
   which CI builds a sample extended agent against the seed under test. The
   portable-install test, which installs independent provider, profile and
-  extension wheels, is a starting point.
+  extension wheels, is a starting point. The [strategy](strategy.md) lowers
+  the priority of multi-generation descent; CI settings are unchanged for now.
 - Split `src/enoch/app/core.py` (about 9,000 lines) along extension points.
 - Add a contribute-back path for generic extensions and lessons.
 
@@ -239,7 +259,10 @@ version skew and make behavior hard to trace.
 - How should the body principle "treat code as body and repository history as
   lineage" apply under the extend model (see section 3)?
 - An agent's self-evolution is effectively the agent extending itself. Where
-  does an agent acting as its own builder fit in the role model?
+  does an agent acting as its own Builder fit in the role model?
+  *Proposed answer, not decided:* an agent that changes its own seed body
+  under human review is doing Agent Creator-tier work on behalf of its human
+  Creator; it is not a separate role.
 - Which parts of today's core should become public extension points, and
   which should stay private so the seed can keep evolving?
 - What evidence should justify a body fork instead of a new extension point?
