@@ -319,6 +319,7 @@ def render_task_board(
     quota_line: str = "",
     held_by: str = "",
     usage_line: str = "",
+    stalled: Mapping[int, str] | None = None,
 ) -> RenderedTaskBoard:
     """Render the board text and a digest of everything except the footer.
 
@@ -335,7 +336,10 @@ def render_task_board(
     A task paused because the task it depends on failed or its PR did not
     land (``TaskJob.dependency_blocked``) needs the human: it is listed under
     ``Needs you (resume or cancel)`` with its short reason, not under Paused.
-    A queued task waiting for an earlier task says ``(after #N)``.
+    A queued task waiting for an earlier task says ``(after #N)``. ``stalled``
+    maps queued tasks that wait on an open PR nothing is moving toward a
+    merge to a short reason; they are listed under ``Needs you (resume or
+    cancel)`` too, not under Queued.
     ``quota_line`` (see :func:`render_quota_line`) is shown last, just above
     the footer, when it is non-empty. ``usage_line`` (today's token usage,
     already rounded by the caller so the digest stays stable) sits just
@@ -355,6 +359,7 @@ def render_task_board(
         quota_line=quota_line,
         held_by=held_by,
         usage_line=usage_line,
+        stalled=dict(stalled or {}),
     )
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
     return RenderedTaskBoard(text=f"{body}\n\n{footer}", digest=digest)
@@ -372,10 +377,13 @@ def _render_body(
     quota_line: str = "",
     held_by: str = "",
     usage_line: str = "",
+    stalled: Mapping[int, str] | None = None,
 ) -> str:
+    stalled = stalled or {}
+    pending = [job for job in status.pending if job.id not in stalled]
     queued = (
         f"Queued (waiting for {held_by} to land)"
-        if held_by and status.pending
+        if held_by and pending
         else "Queued"
     )
     sections = [
@@ -383,7 +391,7 @@ def _render_body(
             "Running",
             [_running_item(status.running)] if status.running is not None else [],
         ),
-        _Section(queued, [_task_item(job) for job in status.pending]),
+        _Section(queued, [_task_item(job) for job in pending]),
         _Section(
             "Paused",
             [
@@ -394,13 +402,16 @@ def _render_body(
         ),
     ]
     held = [job for job in status.paused if job.needs_attention]
-    blocked = [job for job in status.paused if job.dependency_blocked]
+    blocked = [_task_item(job) for job in status.paused if job.dependency_blocked]
+    blocked += [
+        _task_item(job, reason=stalled[job.id]) for job in status.pending if job.id in stalled
+    ]
     if status.awaiting:
         sections.append(_Section("Awaiting completion", [_task_item(job) for job in status.awaiting]))
     if held:
         sections.append(_Section("Needs attention (retry or cancel)", [_task_item(job) for job in held]))
     if blocked:
-        sections.append(_Section("Needs you (resume or cancel)", [_task_item(job) for job in blocked]))
+        sections.append(_Section("Needs you (resume or cancel)", blocked))
     if merging:
         sections.append(
             _Section("Merging", [f"- {_short(item, REQUEST_LIMIT)}" for item in merging])
@@ -729,11 +740,13 @@ def _running_item(job: TaskJob) -> str:
     return f"{item} (started {_local_clock(started)})"
 
 
-def _task_item(job: TaskJob) -> str:
+def _task_item(job: TaskJob, *, reason: str = "") -> str:
     item = f"- #{job.id} {_short(job.text, REQUEST_LIMIT)}"
     if job.parent_task_id is not None:
         item += f" (retry of #{job.parent_task_id})"
-    if job.dependency_blocked:
+    if reason:
+        item += f" ({reason})"
+    elif job.dependency_blocked:
         item += f" ({job.dependency_reason or f'#{job.depends_on} did not land'})"
     elif job.depends_on is not None and job.status == "pending" and not job.dependency_overridden:
         item += f" (after #{job.depends_on})"

@@ -10,7 +10,8 @@ what that dependency means for the task:
 - ``waiting``: the earlier task has not finished yet, or one of its reviews is
   still on its way (CI running, a pending merge, or a merge nobody asked for
   yet). The task stays queued; later tasks without a dependency may start
-  before it.
+  before it. ``/task resume <id>`` runs it without waiting
+  (``DependencyIndex.holds``).
 - ``blocked``: the earlier task failed, timed out, was stopped, cancelled or
   reverted, completed with work it never published, or one of its reviews was
   closed without merging, hit a merge conflict, or had its pending merge
@@ -24,8 +25,11 @@ steps after it go back to waiting and continue once the retry lands.
 
 How each review ended is recorded on the task that published it
 (``TaskJob.review_outcomes``) by Enoch's existing review tracking: the
-pending-merge watcher, CI watches, and Enoch's own landings. Nothing here talks
-to a forge.
+pending-merge watcher, CI watches, and Enoch's own landings. A review can also
+end where none of them sees it (merged by hand on the forge, or while the
+daemon was down or ran older code). ``awaited_reviews`` lists the reviews a
+waiting task needs that have no outcome yet, so the application can look those
+up (enoch.app.task_dependencies). Nothing here talks to a forge.
 
 Tasks without a dependency are never affected.
 
@@ -120,6 +124,23 @@ class DependencySettlement:
     requeued: tuple["TaskJob", ...] = ()
 
 
+@dataclass(frozen=True)
+class AwaitedReview:
+    """A review a queued task waits for, with no recorded outcome yet.
+
+    ``task_id`` is the waiting task; ``target_id`` published ``url`` (the
+    earlier task, or the retry standing in for it) and has completed.
+    ``label`` names both for a short reason, for example ``#93 PR #133``.
+    """
+
+    task_id: int
+    target_id: int
+    url: str
+    label: str
+    # When the publishing task completed (ISO time), or "".
+    completed_at: str = ""
+
+
 class DependencyIndex:
     """Evaluates dependencies against one snapshot of every task in the queue."""
 
@@ -157,6 +178,55 @@ class DependencyIndex:
             return DependencyState(BLOCKED, f"#{job.depends_on} is missing", job.depends_on)
         return _target_state(target, label=_task_label(job.depends_on, target))
 
+    def holds(self, job: "TaskJob") -> bool:
+        """Whether ``job`` is queued but may not start yet because of its dependency.
+
+        ``/task resume <id>`` releases such a task: it then runs without waiting.
+        """
+
+        return (
+            job.status == "pending"
+            and job.depends_on is not None
+            and not job.dependency_overridden
+            and not self.state(job).allows_start
+        )
+
+    def awaited_reviews(self, jobs: Iterable["TaskJob"]) -> tuple[AwaitedReview, ...]:
+        """Reviews the queued ``jobs`` wait for whose outcome nobody recorded.
+
+        Only for a task that is waiting (not blocked) on an earlier task that
+        has completed: every review that task published either landed or has
+        no outcome yet, and the ones without an outcome are returned, in queue
+        order. Tasks without a dependency, or already resumed past it, are
+        skipped.
+        """
+
+        awaited: list[AwaitedReview] = []
+        for job in jobs:
+            if job.status != "pending" or job.depends_on is None or job.dependency_overridden:
+                continue
+            state = self.state(job)
+            if state.state != WAITING or state.target_id is None:
+                continue
+            target = self.find(state.target_id)
+            if target is None or target.status not in _COMPLETED_STATUSES:
+                continue
+            outcomes = {review_key(url): outcome for url, outcome in target.review_outcomes.items()}
+            label = _task_label(job.depends_on, target)
+            for url in published_reviews(target):
+                if outcomes.get(review_key(url)):
+                    continue
+                awaited.append(
+                    AwaitedReview(
+                        task_id=job.id,
+                        target_id=target.id,
+                        url=url,
+                        label=f"{label} {_review_label(url)}",
+                        completed_at=target.completed_at,
+                    )
+                )
+        return tuple(awaited)
+
     def describe(self, job: "TaskJob") -> str:
         """One line for ``/task show`` and ``/queue``; empty without a dependency.
 
@@ -187,6 +257,23 @@ def dependency_state(job: "TaskJob", jobs: Iterable["TaskJob | None"]) -> Depend
     """Evaluate ``job``'s dependency against ``jobs`` (every task in the queue)."""
 
     return DependencyIndex(jobs).state(job)
+
+
+def awaited_reviews(status: "TaskQueueStatus") -> tuple[AwaitedReview, ...]:
+    """Reviews queued tasks wait for that have no recorded outcome (see ``AwaitedReview``)."""
+
+    if not any(job.depends_on is not None for job in status.pending):
+        return ()
+    return dependency_index(status).awaited_reviews(status.pending)
+
+
+def stalled_reason(review: AwaitedReview) -> str:
+    """Short reason for a task waiting on an open PR that nothing is merging.
+
+    For example ``#93 PR #133 open, nothing merging it``.
+    """
+
+    return f"{review.label} open, nothing merging it"
 
 
 def review_outcome_label(outcome: str) -> str:

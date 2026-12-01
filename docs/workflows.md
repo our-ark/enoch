@@ -192,8 +192,13 @@ chained step no longer needs to check that the previous PR landed.
 - **Waiting**: the earlier task is still queued, running or paused, or its PR
   is still on its way: CI running, a pending merge (including a branch that is
   behind and being updated), or a PR nobody asked to merge yet. The task stays
-  queued and is not on the board's "needs you" list (the PR itself is, when it
-  needs the human). Later tasks without a dependency may start before it.
+  queued. Later tasks without a dependency may start before it. While the PR
+  is moving on its own (a pending merge, which PR auto-merge registers when it
+  applies, or CI that is still running or being fixed) the task is not on the
+  board's "needs you" list. Once the PR is open and nothing in Enoch is moving
+  it toward a merge, the board lists the task under `Needs you (resume or
+  cancel)` with a reason such as `#93 PR #133 open, nothing merging it`, so it
+  never waits unseen. `/task resume <id>` runs a waiting task without waiting.
 - **Blocked**: the earlier task failed, timed out, was stopped, cancelled or
   reverted, or completed with a captured revision it never published, or its
   PR was closed without merging, hit a merge conflict, or had its pending
@@ -203,7 +208,7 @@ chained step no longer needs to check that the previous PR landed.
   human hears once, and the board lists it under `Needs you (resume or cancel)`
   with that reason. `/task resume <id>` runs it anyway; `/task cancel <id>`
   drops it. `/task resume all` and automatic resumes (runtime access,
-  restarts) skip it.
+  restarts) skip it, and never release a waiting task either.
 
 A dependency-paused task does not hold the rest of the queue, unlike tasks
 paused for runtime access, and it is not counted in `paused_count`. A task
@@ -215,13 +220,23 @@ again requeues them the same way, to wait for it to land. Tasks without a
 dependency behave exactly as before.
 
 How a PR ended is recorded on the task that published it
-(`TaskJob.review_outcomes`) by the existing review tracking, with no extra
-forge polling: the pending-merge watcher (landed, stopped with its reason,
-cancelled, closed), CI and board tracking of published reviews (landed,
-closed, merge conflict, no longer tracked after 14 days), and Enoch's own
-landings through `/pr merge` and PR auto-merge. A new merge request clears a
-stopped outcome. The daemon settles dependencies before it starts work, once
-per poll cycle and between tasks.
+(`TaskJob.review_outcomes`) by the existing review tracking: the pending-merge
+watcher (landed, stopped with its reason, cancelled, closed), CI and board
+tracking of published reviews (landed, closed, merge conflict, no longer
+tracked after 14 days), and Enoch's own landings through `/pr merge` and PR
+auto-merge. A new merge request clears a stopped outcome. The daemon settles
+dependencies before it starts work, once per poll cycle and between tasks.
+
+A PR can also end where that tracking does not see it: merged by hand on the
+forge, landed while the daemon was down or restarting, or landed by a daemon
+still running older code. So before settling, the daemon looks up the PRs a
+waiting task needs whose task completed and that have no recorded outcome,
+and only those, through the review provider (`forge.inspect`). It looks each
+one up at most every three minutes, and right away after the daemon starts.
+There is no general polling. A landed PR is recorded as landed and the waiting
+task starts; a closed one is recorded as closed and the task pauses with that
+reason; an open one stays as it is. A lookup error is recorded as a system
+event (`task_dependency_review_check_failed`) and the queue keeps running.
 
 Engines declare this optional feature as `WORKFLOW_FEATURE_TASK_DEPENDENCIES`
 and implement `TaskDependencyWorkflow` (`settle_dependencies()` and

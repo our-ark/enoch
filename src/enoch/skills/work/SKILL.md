@@ -70,8 +70,9 @@ When work is queued:
     permission or configuration errors, and unknown failures as non-retryable.
     Record attempt, failure code, failure class, and retry disposition in task
     events. Keep `/task retry <id>` as the explicit human override.
-12. `/task resume <id|all>` resumes only paused tasks without changing their
-    ids or causal history.
+12. `/task resume <id|all>` resumes paused tasks without changing their ids
+    or causal history. By id it also releases a queued task that waits for its
+    `--after` task: it runs without waiting. Automatic resumes never do that.
 13. Never restart the daemon while a task is running. Defer `/update` and
     automatic-update restarts until the queue is idle. If a restart still
     interrupts a task, pause it and resume it automatically after the restart;

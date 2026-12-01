@@ -1179,13 +1179,16 @@ def _task_usage(prefix: str) -> str:
                 "its PR landed (or it completed without a PR). If task <id> fails, times out or "
                 "is stopped, or its PR is closed, conflicts or its pending merge is cancelled, "
                 f"this task pauses and needs you: {command} resume <this id> runs it anyway, "
-                f"{command} cancel <this id> drops it. After {command} retry <id>, it waits for "
-                "the retry. Chain a series step by step with each receipt's task id. "
-                "Options combine: --merge=never --after=94 <request>"
+                f"{command} cancel <this id> drops it. While it is still waiting, "
+                f"{command} resume <this id> also runs it without waiting. After {command} "
+                "retry <id>, it waits for the retry. Chain a series step by step with each "
+                "receipt's task id. Options combine: --merge=never --after=94 <request>"
             ),
             f"{command} cancel <id> - cancel a queued background task",
             f"{command} resume <id|all> - continue paused tasks with the same ids "
-            "(all skips tasks paused after a failed step; resume those by id)",
+            "(all skips tasks paused after a failed step; resume those by id). "
+            "By id it also runs a queued task that is waiting for its --after task, "
+            "without waiting",
             f"{command} retry <id> - retry a failed or cancelled task as a new linked task "
             "(it continues on a PR the task already opened)",
             (

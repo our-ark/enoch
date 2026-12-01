@@ -601,7 +601,8 @@ The same review tracking also tells the task queue how each task's PR ended
 cancelled). A task queued with `/task --after=<id>` uses it to run once that
 PR landed, or to pause for the human when it did not; see
 [Task dependencies](workflows.md#task-dependencies). The board lists such a
-paused task in its own `Needs you (resume or cancel)` section.
+paused task in its own `Needs you (resume or cancel)` section, together with
+queued tasks that wait on an open PR nothing is merging.
 
 Ordinary queued tasks require `runtime.execute`, `vcs.inspect`,
 `vcs.authoritative`, `vcs.workspace`, `vcs.capture`, and `forge.review`.
