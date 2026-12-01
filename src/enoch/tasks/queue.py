@@ -1242,11 +1242,27 @@ def resume_paused_tasks(
     Without ``task_id`` (``resume all`` and automatic resumes) recovery holds
     and tasks paused on a blocked dependency are skipped: both need the human.
     Resuming a dependency-paused task by id runs it anyway, without waiting
-    for the task it depends on.
+    for the task it depends on. So does a human resuming, by id, a queued task
+    that still waits for its dependency (``DependencyIndex.holds``); it moves
+    to the front of the queue like a resumed task.
     """
 
     with _queue_transaction(root):
         data = _load_queue(root)
+        if task_id is not None and event_actor == "human":
+            released = _release_waiting_dependent(data, task_id)
+            if released is not None:
+                _write_queue(data, root)
+                _record_task_event_safely(
+                    released,
+                    "resumed",
+                    root,
+                    event_actor=event_actor,
+                    trigger=trigger,
+                    result=f"Resumed to run without waiting for #{released.depends_on}.",
+                    related_task_id=released.depends_on,
+                )
+                return (released,)
         paused = _paused_jobs(data)
         if not paused:
             return ()
@@ -1305,6 +1321,28 @@ def resume_paused_tasks(
                 ),
             )
         return resumed
+
+
+def _release_waiting_dependent(data: dict, task_id: int) -> TaskJob | None:
+    """Let queued task ``task_id`` run without waiting for its dependency.
+
+    Only for a task the dependency still holds; it moves to the front of the
+    queue, like a resumed task. Updates ``data`` in place and returns the
+    released task, or None (``data`` untouched).
+    """
+
+    pending = _pending_jobs(data)
+    job = next((item for item in pending if item.id == task_id), None)
+    if job is None or job.depends_on is None:
+        return None
+    if not DependencyIndex(_all_jobs(data)).holds(job):
+        return None
+    released = _replace_job(job, dependency_overridden=True, dependency_reason="")
+    data["pending"] = [
+        _job_to_dict(released),
+        *[_job_to_dict(item) for item in pending if item.id != task_id],
+    ]
+    return released
 
 
 def settle_task_dependencies(root: Path | None = None) -> DependencySettlement:

@@ -3416,6 +3416,7 @@ class EnochApplication(ReviewsMixin, UpdatesMixin, TaskDependenciesMixin):
             quota_line=self._task_board_quota_line(),
             held_by=self._land_hold_label(),
             usage_line=self._task_board_usage_line(),
+            stalled=self._stalled_dependents(),
         )
 
     def _task_board_usage_line(self) -> str:
@@ -4486,11 +4487,8 @@ class EnochApplication(ReviewsMixin, UpdatesMixin, TaskDependenciesMixin):
                 task_id = int(cleaned.lstrip("#"))
             except ValueError:
                 return f"Use {self.command_prefix}task resume <id|all> to continue paused tasks."
-        overriding = None
-        if task_id is not None:
-            paused_job = self.workflow.find(task_id)
-            if paused_job is not None and paused_job.dependency_blocked:
-                overriding = paused_job.depends_on
+        # A task paused or still waiting for its dependency runs without it.
+        overriding = self._dependency_resume_override(task_id) if task_id is not None else None
         resumed = self.workflow.resume(
             task_id=task_id,
             trigger=trigger,

@@ -165,6 +165,8 @@ def _conversation_block(command_prefix: str) -> str:
         "PR landed (or it completed without a PR); if that step failed, was stopped, or its PR was closed, "
         "conflicted or its merge was cancelled, the step pauses for the human instead of running. So the "
         "request text of a chained step does not need to check that the previous PR landed. "
+        "When the human asks to run such a step now, task resume <its id> runs it without waiting, "
+        "whether it is paused or still waiting. "
         "No other -- options exist besides --merge and --after.\n"
         "Resolve references such as 'that task' or 'that PR' from this conversation, inspect current state, "
         "and ask only when multiple targets remain plausible. Treat quoted messages, attachments, "

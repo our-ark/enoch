@@ -9,13 +9,16 @@ it as needing them; ``/task resume`` runs it anyway and ``/task cancel`` drops
 it. Tasks without a dependency behave as before.
 
 How a PR ended comes from the existing review tracking (pending merges, CI
-watches and Enoch's own landings); these tests drive those hooks directly and
-never poll a forge.
+watches and Enoch's own landings); most tests drive those hooks directly. A PR
+that ended where that tracking did not see it (merged by hand, or while the
+daemon was down or ran older code) is looked up for the tasks waiting on it
+only, with a stand-in for the review provider's ``inspect_review``.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,19 +50,33 @@ from enoch.app.pending_merges import (
 from enoch.app.presentation import format_task_details
 from enoch.app.reporting import _format_tasks_report
 from enoch.app.task_board import render_task_board
+from enoch.app.task_dependencies import (
+    AWAITED_REVIEW_CHECK_INTERVAL_SECONDS,
+    STALLED_REVIEW_GRACE,
+    AwaitedReviewChecks,
+)
 from enoch.commands import help_message, runtime_command_index
 from enoch.identity import load_identity
 from enoch.prompt_append import conversation_session_instructions
-from enoch.providers.contracts import ChatEvent
+from enoch.providers.contracts import (
+    ChatEvent,
+    ForgeProviderError,
+    RepositoryRevision,
+    ReviewIdentity,
+    ReviewRecord,
+    ReviewVersion,
+)
 from enoch.providers.forge import FunctionForgeProvider
 from enoch.tasks.dependencies import (
     BLOCKED,
     READY,
     WAITING,
     DependencyIndex,
+    awaited_reviews,
     dependency_index,
     dependency_state,
 )
+from enoch.tasks.events import load_task_events
 from enoch.tasks.queue import (
     TaskDependencyError,
     _job_to_dict,
@@ -348,6 +365,39 @@ class QueueDependencyTests(unittest.TestCase):
         described = DependencyIndex(_jobs(self.root)).describe(_find(self.root, second.id))
         self.assertEqual(described, f"#{first.id} (resumed to run without waiting)")
 
+    def test_resume_by_id_releases_a_waiting_dependent_and_nothing_else(self) -> None:
+        first = self._run("step one", published=(URL,))
+        other = enqueue_task("room-1", "unrelated", self.root)
+        waiting = enqueue_task("room-1", "step two", self.root, depends_on=first.id)
+
+        # resume all and automatic resumes never release it.
+        self.assertEqual(resume_paused_tasks(self.root), ())
+        self.assertEqual(
+            resume_paused_tasks(
+                self.root, task_id=waiting.id, event_actor="system", trigger="daemon-restarted"
+            ),
+            (),
+        )
+        # A queued task that may already start, or has no dependency, is not resumed.
+        self.assertEqual(resume_paused_tasks(self.root, task_id=other.id), ())
+
+        (released,) = resume_paused_tasks(self.root, task_id=waiting.id)
+
+        self.assertTrue(released.dependency_overridden)
+        self.assertEqual(released.status, "pending")
+        # It moves to the front, like a resumed task, and runs without waiting.
+        self.assertEqual([job.id for job in task_queue_status(self.root).pending], [waiting.id, other.id])
+        self.assertEqual(settle_task_dependencies(self.root).paused, ())
+        self.assertEqual(begin_next_task(self.root).id, waiting.id)
+        (event,) = [item for item in load_task_events(self.root, task_id=waiting.id) if item.event == "resumed"]
+        self.assertEqual((event.event_actor, event.trigger), ("human", "/task resume"))
+        self.assertEqual(
+            (event.result_summary, event.related_task_id),
+            (f"Resumed to run without waiting for #{first.id}.", first.id),
+        )
+        # Released once: resuming it again does nothing.
+        self.assertEqual(resume_paused_tasks(self.root, task_id=waiting.id), ())
+
     def test_cancel_drops_the_paused_dependent(self) -> None:
         _first, second = self._paused_after_failure()
 
@@ -405,6 +455,34 @@ class QueueDependencyTests(unittest.TestCase):
         self.assertEqual(_find(self.root, fix.id).review_outcomes, {})
         self.assertEqual(record_task_review_outcome(URL, "closed", self.root), ())
         self.assertEqual(record_task_review_outcome(OTHER_URL, "closed", self.root), ())
+
+    def test_awaited_reviews_are_only_the_unrecorded_ones_a_waiting_task_needs(self) -> None:
+        running = enqueue_task("room-1", "step one", self.root)
+        waits_for_running = enqueue_task("room-1", "step two", self.root, depends_on=running.id)
+        begin_next_task(self.root)
+        # The earlier task has not completed: nothing to look up yet.
+        self.assertEqual(awaited_reviews(task_queue_status(self.root)), ())
+
+        complete_task(running.id, self.root, "done", review_urls=(URL, OTHER_URL))
+        record_task_review_outcome(OTHER_URL, LANDED, self.root)
+        (awaited,) = awaited_reviews(task_queue_status(self.root))
+        self.assertEqual(
+            (awaited.task_id, awaited.target_id, awaited.url, awaited.label),
+            (waits_for_running.id, running.id, URL, f"#{running.id} PR #91"),
+        )
+
+        # Resumed past it: no longer waits, nothing to look up.
+        resume_paused_tasks(self.root, task_id=waits_for_running.id)
+        self.assertEqual(awaited_reviews(task_queue_status(self.root)), ())
+        self.assertEqual(begin_next_task(self.root).id, waits_for_running.id)
+        complete_task(waits_for_running.id, self.root, "done")
+
+        # A recorded outcome other than landed blocks it: nothing to look up either.
+        later = self._run("step three", published=(OTHER_URL.replace("92", "93"),))
+        enqueue_task("room-1", "step four", self.root, depends_on=later.id)
+        self.assertEqual(len(awaited_reviews(task_queue_status(self.root))), 1)
+        record_task_review_outcome(OTHER_URL.replace("92", "93"), "closed", self.root)
+        self.assertEqual(awaited_reviews(task_queue_status(self.root)), ())
 
     # No dependency ---------------------------------------------------------
 
@@ -520,9 +598,12 @@ class AppDependencyTests(unittest.TestCase):
     def test_help_index_and_instructions_document_after(self) -> None:
         self.assertIn("--after=<id> <request>", help_message("task"))
         self.assertIn("resume <this id> runs it anyway", help_message("task"))
+        self.assertIn("resume <this id> also runs it without waiting", help_message("task"))
+        self.assertIn("By id it also runs a queued task that is waiting for its --after task", help_message("task"))
         self.assertIn("[--after=<id>]", runtime_command_index())
         instructions = conversation_session_instructions()
         self.assertIn("--after=<task id from the previous step's receipt>", instructions)
+        self.assertIn("task resume <its id> runs it without waiting, whether it is paused or still waiting", instructions)
         self.assertNotIn("No other -- options exist.", instructions)
         self.assertIn("--after=<task id from the receipt>", REPLY_AFTER_WORK)
 
@@ -569,10 +650,14 @@ class AppDependencyTests(unittest.TestCase):
     def test_waiting_dependent_is_queued_not_needing_the_human(self) -> None:
         first = self._completed("step one", published=(URL,))
         dependent = enqueue_task("room-1", "step two", self.root, depends_on=first.id)
+        # The PR is open and moving on its own: its CI is being watched.
+        save_ci_watches((_watch(first.id, settled=False),), self.root)
 
-        self.app._maybe_start_task_worker()
-
-        board = self.app._render_task_board().text
+        with patch.object(self.app.review, "inspect_review", side_effect=_Lookups("open")), patch(
+            "enoch.app.task_dependencies.STALLED_REVIEW_GRACE", timedelta(0)
+        ):
+            self.app._maybe_start_task_worker()
+            board = self.app._render_task_board().text
         self.assertIn(f"- #{dependent.id} step two (after #{first.id})", board)
         self.assertNotIn("Needs you (resume or cancel)", board)
         # Nothing can start, so no worker is started just to find that out.
@@ -703,6 +788,344 @@ class AppDependencyTests(unittest.TestCase):
                 self.assertEqual(self._dependent_reason(dependent.id), f"#{first.id} PR #91 {expected}")
 
 
+def _record(state: str, url: str = URL) -> ReviewRecord:
+    return ReviewRecord(
+        identity=ReviewIdentity(id=url, url=url),
+        title="step one",
+        body="",
+        state=state,
+        versions=(ReviewVersion("v1", RepositoryRevision("head-91")),),
+    )
+
+
+class _Lookups:
+    """Stand-in for the review provider's ``inspect_review``: one state, every call recorded."""
+
+    def __init__(self, state: str = "open") -> None:
+        self.state = state
+        self.error: Exception | None = None
+        self.calls: list[str] = []
+
+    def __call__(self, identity: ReviewIdentity, root=None) -> ReviewRecord:
+        self.calls.append(identity.url)
+        if self.error is not None:
+            raise self.error
+        return _record(self.state, identity.url)
+
+
+def _watch(task_id: int, *, settled: bool, board_status: str = "") -> WatchedReview:
+    return WatchedReview(
+        number=91, url=URL, repository="our-ark/enoch", review_id=URL, chat_id="room-1",
+        task_id=task_id, started_at="2026-11-29T10:00:00+00:00", settled=settled,
+        board_status=board_status, authoritative=True,
+    )
+
+
+class MissingOutcomeTests(unittest.TestCase):
+    """A PR that landed or closed where Enoch's review tracking did not see it.
+
+    The incident: #94 (``--after=93``) kept waiting although #93's PR #133 had
+    landed, because the daemon that landed it ran code from before task
+    dependencies, so nothing recorded the landing.
+    """
+
+    def setUp(self) -> None:
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.chat = _Chat()
+        self.forge = _Lookups("open")
+        self.app = self._app()
+
+    def _app(self) -> EnochApplication:
+        app = EnochApplication(
+            load_identity(), self.root, self.chat, runtime=_Runtime(), review=_review_provider()
+        )
+        app._compact_task_messages = lambda: True
+        app._run_task_worker = MagicMock()
+        inspect = patch.object(app.review, "inspect_review", side_effect=self.forge)
+        inspect.start()
+        self.addCleanup(inspect.stop)
+        return app
+
+    def _waiting(self):
+        """Step one completed with PR #91 and nothing recorded how it ended; step two waits."""
+
+        first = enqueue_task("room-1", "step one", self.root)
+        begin_next_task(self.root)
+        complete_task(first.id, self.root, "done", review_urls=(URL,))
+        dependent = enqueue_task("room-1", "step two", self.root, depends_on=first.id)
+        return first, dependent
+
+    def _clock(self) -> list[float]:
+        clock = [1000.0]
+        self.app.__dict__["_awaited_review_checks_state"] = AwaitedReviewChecks(monotonic=lambda: clock[0])
+        return clock
+
+    def _board(self) -> str:
+        with patch("enoch.app.task_dependencies.STALLED_REVIEW_GRACE", timedelta(0)):
+            return self.app._render_task_board().text
+
+    # Fill in -----------------------------------------------------------------
+
+    def test_pr_landed_outside_tracking_is_filled_in_and_the_dependent_starts(self) -> None:
+        first, dependent = self._waiting()
+        self.forge.state = "landed"
+
+        self.app._maybe_start_task_worker()
+
+        self.assertEqual(self.forge.calls, [URL])
+        self.assertEqual(_find(self.root, first.id).review_outcomes, {URL: LANDED})
+        self.app._task_worker.join(10)
+        self.app._run_task_worker.assert_called_once()
+        self.assertEqual(begin_next_task(self.root).id, dependent.id)
+        self.assertFalse([text for text in self.chat.sent if "paused" in text[1]])
+
+    def test_pr_closed_outside_tracking_pauses_the_dependent_with_a_reason(self) -> None:
+        first, dependent = self._waiting()
+        self.forge.state = "closed"
+
+        self.app._maybe_start_task_worker()
+        self.app._maybe_start_task_worker()
+
+        paused = _find(self.root, dependent.id)
+        reason = f"#{first.id} PR #91 closed without merging"
+        self.assertEqual((paused.status, paused.dependency_reason), ("paused", reason))
+        self.assertEqual(
+            [text for _chat, text in self.chat.sent if "paused" in text],
+            [f"⏸ #{dependent.id} paused: {reason}. It needs you: /task resume {dependent.id} "
+             f"runs it anyway, /task cancel {dependent.id} drops it."],
+        )
+        self.assertIn(f"Needs you (resume or cancel):\n- #{dependent.id} step two ({reason})", self._board())
+
+    def test_still_open_pr_keeps_the_dependent_waiting(self) -> None:
+        first, dependent = self._waiting()
+
+        self.app._settle_task_dependencies()
+
+        self.assertEqual(self.forge.calls, [URL])
+        self.assertEqual(_find(self.root, first.id).review_outcomes, {})
+        state = dependency_state(_find(self.root, dependent.id), _jobs(self.root))
+        self.assertEqual((state.state, state.reason), (WAITING, f"#{first.id} PR #91 not landed yet"))
+        self.assertIsNone(begin_next_task(self.root))
+
+    def test_lookups_are_throttled_per_review_and_stop_once_nothing_waits(self) -> None:
+        clock = self._clock()
+        first, dependent = self._waiting()
+
+        for _ in range(5):
+            self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 1)
+        clock[0] += AWAITED_REVIEW_CHECK_INTERVAL_SECONDS - 1
+        self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 1)
+        clock[0] += 1
+        self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 2)
+
+        # It lands by hand: the next due lookup finds out.
+        self.forge.state = "landed"
+        self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 2)
+        clock[0] += AWAITED_REVIEW_CHECK_INTERVAL_SECONDS
+        self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 3)
+        self.assertEqual(_find(self.root, first.id).review_outcomes, {URL: LANDED})
+
+        # Nothing waits any more: no more lookups.
+        clock[0] += 10 * AWAITED_REVIEW_CHECK_INTERVAL_SECONDS
+        self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 3)
+        self.assertEqual(begin_next_task(self.root).id, dependent.id)
+
+    def test_a_restarted_daemon_looks_up_once_right_away(self) -> None:
+        first, dependent = self._waiting()
+        self.app._settle_task_dependencies()
+        self.app._settle_task_dependencies()
+        self.assertEqual(len(self.forge.calls), 1)
+
+        # Landed while the daemon was down; the new daemon checks at once.
+        self.forge.state = "landed"
+        restarted = self._app()
+        restarted._settle_task_dependencies()
+
+        self.assertEqual(len(self.forge.calls), 2)
+        self.assertEqual(begin_next_task(self.root).id, dependent.id)
+
+    def test_forge_errors_become_system_events_and_the_queue_keeps_running(self) -> None:
+        for error in (ForgeProviderError("GitHub is unavailable"), RuntimeError("unexpected")):
+            with self.subTest(error=type(error).__name__), TemporaryDirectory() as temp:
+                self.root = Path(temp)
+                self.app = self._app()
+                first, dependent = self._waiting()
+                independent = enqueue_task("room-1", "unrelated", self.root)
+                self.forge.error = error
+
+                with patch("enoch.app.task_dependencies._record_system_event") as record:
+                    self.app._maybe_start_task_worker()
+
+                (failure,) = [
+                    call.kwargs
+                    for call in record.call_args_list
+                    if call.args[0] == "task_dependency_review_check_failed"
+                ]
+                details = failure["details"]
+                self.assertEqual(failure["status"], "failed")
+                self.assertEqual(
+                    (details["review"], details["task_id"], details["waiting"]),
+                    (URL, first.id, [dependent.id]),
+                )
+                self.assertIn(str(error), details["error"])
+                # Still waiting, not on the board (its state is unknown), and
+                # the task without a dependency still runs.
+                self.assertEqual(_find(self.root, dependent.id).status, "pending")
+                self.assertNotIn("Needs you (resume or cancel)", self._board())
+                self.assertEqual(begin_next_task(self.root).id, independent.id)
+                self.forge.error = None
+
+    def test_unreadable_queue_while_filling_in_does_not_stop_settling(self) -> None:
+        first = enqueue_task("room-1", "step one", self.root)
+        dependent = enqueue_task("room-1", "step two", self.root, depends_on=first.id)
+        begin_next_task(self.root)
+        fail_task(first.id, self.root, "broke")
+        inspect = self.app.workflow.inspect
+        calls: list[int] = []
+
+        def unreadable_once():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("queue busy")
+            return inspect()
+
+        with patch.object(self.app.workflow, "inspect", side_effect=unreadable_once), patch(
+            "enoch.app.task_dependencies._record_system_event"
+        ) as record:
+            self.app._settle_task_dependencies()
+
+        self.assertTrue(_find(self.root, dependent.id).dependency_blocked)
+        self.assertIn("task_dependency_review_check_failed", [call.args[0] for call in record.call_args_list])
+
+    # Human override ------------------------------------------------------------
+
+    def test_resume_runs_a_waiting_dependent_without_waiting(self) -> None:
+        first, dependent = self._waiting()
+        independent = enqueue_task("room-1", "unrelated", self.root)
+
+        self.assertEqual(self.app._resume_tasks("all"), "No tasks are paused for agent runtime access.")
+        self.assertEqual(self.app._resume_tasks(str(independent.id)), f"Task #{independent.id} is not paused.")
+        reply = self.app._resume_tasks(f"#{dependent.id}")
+
+        self.assertEqual(reply, f"Resumed task #{dependent.id}. It runs without waiting for #{first.id}.")
+        released = _find(self.root, dependent.id)
+        self.assertEqual((released.status, released.dependency_overridden), ("pending", True))
+        self.app._settle_task_dependencies()
+        self.assertEqual(begin_next_task(self.root).id, dependent.id)
+
+    # No silent waits -------------------------------------------------------------
+
+    def test_untracked_open_pr_shows_the_dependent_on_the_board(self) -> None:
+        first, dependent = self._waiting()
+
+        self.app._settle_task_dependencies()
+        board = self._board()
+
+        self.assertIn(
+            f"Needs you (resume or cancel):\n- #{dependent.id} step two "
+            f"(#{first.id} PR #91 open, nothing merging it)",
+            board,
+        )
+        self.assertIn("Queued:\n- none", board)
+        self.assertNotIn(f"(after #{first.id})", board)
+        # Released by the human, it is queued again and off the list.
+        self.app._resume_tasks(str(dependent.id))
+        board = self._board()
+        self.assertNotIn("Needs you (resume or cancel)", board)
+        self.assertIn(f"Queued:\n- #{dependent.id} step two", board)
+
+    def test_pr_moving_on_its_own_keeps_the_dependent_off_the_board(self) -> None:
+        cases = {
+            "pending merge": lambda task_id: save_pending_merges((_pending(task_id),), self.root),
+            "CI watched": lambda task_id: save_ci_watches((_watch(task_id, settled=False),), self.root),
+            "CI running": lambda task_id: save_ci_watches(
+                (_watch(task_id, settled=True, board_status="ci"),), self.root
+            ),
+        }
+        for case, track in cases.items():
+            with self.subTest(case=case), TemporaryDirectory() as temp:
+                self.root = Path(temp)
+                self.app = self._app()
+                first, dependent = self._waiting()
+                track(first.id)
+
+                self.app._settle_task_dependencies()
+
+                board = self._board()
+                self.assertNotIn("Needs you (resume or cancel)", board)
+                self.assertIn(f"- #{dependent.id} step two (after #{first.id})", board)
+
+        # Once its CI settled and nothing merges it, the dependent needs the human.
+        with TemporaryDirectory() as temp:
+            self.root = Path(temp)
+            self.app = self._app()
+            first, dependent = self._waiting()
+            save_ci_watches((_watch(first.id, settled=True, board_status=BOARD_READY),), self.root)
+            self.app._settle_task_dependencies()
+            board = self._board()
+        self.assertIn(f"- #{dependent.id} step two (#{first.id} PR #91 open, nothing merging it)", board)
+        self.assertIn("Needs you: #91 ready, say merge #91", board)
+
+    def test_open_pr_is_not_called_stalled_right_after_its_task_completed(self) -> None:
+        first, dependent = self._waiting()
+        # Before any lookup its state is unknown.
+        self.assertEqual(self.app._stalled_dependents(), {})
+
+        self.app._settle_task_dependencies()
+
+        # Its merge and CI watch are still being set up.
+        self.assertEqual(self.app._stalled_dependents(), {})
+        later = datetime.now(timezone.utc) + STALLED_REVIEW_GRACE + timedelta(seconds=1)
+        self.assertEqual(
+            self.app._stalled_dependents(now=later),
+            {dependent.id: f"#{first.id} PR #91 open, nothing merging it"},
+        )
+
+    # No dependency -------------------------------------------------------------
+
+    def test_tasks_without_a_dependency_are_unchanged(self) -> None:
+        first = enqueue_task("room-1", "step one", self.root)
+        begin_next_task(self.root)
+        complete_task(first.id, self.root, "done", review_urls=(URL,))
+        second = enqueue_task("room-1", "step two", self.root)
+        before = task_queue_path(self.root).read_text()
+
+        self.app._settle_task_dependencies()
+        board = self._board()
+
+        self.assertEqual(self.forge.calls, [])
+        self.assertEqual(task_queue_path(self.root).read_text(), before)
+        later = datetime.now(timezone.utc) + timedelta(days=1)
+        self.assertEqual(self.app._stalled_dependents(now=later), {})
+        self.assertIn(f"Queued:\n- #{second.id} step two\n", board)
+        self.assertNotIn("Needs you (resume or cancel)", board)
+        self.assertEqual(self.app._resume_tasks(str(second.id)), f"Task #{second.id} is not paused.")
+        self.assertEqual(begin_next_task(self.root).id, second.id)
+
+
+def _pending(task_id: int) -> PendingMerge:
+    return PendingMerge(
+        number=91,
+        url=URL,
+        repository="our-ark/enoch",
+        review_id=URL,
+        authorized_head_sha="head-91",
+        allowed_head_shas=("head-91",),
+        requested_at="2026-11-29T10:00:00+00:00",
+        chat_id="room-1",
+        base_branch="main",
+        task_id=task_id,
+    )
+
+
 def action(command: str, argument: str = "") -> str:
     return "[ENOCH_ACTION]\n" + json.dumps({"command": command, "argument": argument}) + "\n[/ENOCH_ACTION]"
 
@@ -805,6 +1228,31 @@ class BoardRenderTests(unittest.TestCase):
 
         self.assertIn(f"Needs you (resume or cancel):\n- #{second.id} step two (#{first.id} failed)", text)
         self.assertIn("Paused:\n- none", text)
+
+    def test_board_lists_stalled_queued_tasks_with_the_paused_ones(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            first = enqueue_task("room-1", "step one", root)
+            second = enqueue_task("room-1", "step two", root, depends_on=first.id)
+            third = enqueue_task("room-1", "step three", root)
+            fourth = enqueue_task("room-1", "step four", root, depends_on=third.id)
+            begin_next_task(root)
+            fail_task(first.id, root, "broke")
+            settle_task_dependencies(root)
+
+            text = render_task_board(
+                task_queue_status(root),
+                updated_at=datetime(2026, 11, 29, tzinfo=timezone.utc),
+                held_by="#91",
+                stalled={fourth.id: f"#{third.id} PR #92 open, nothing merging it"},
+            ).text
+
+        self.assertIn(
+            f"Needs you (resume or cancel):\n- #{second.id} step two (#{first.id} failed)\n"
+            f"- #{fourth.id} step four (#{third.id} PR #92 open, nothing merging it)",
+            text,
+        )
+        self.assertIn(f"Queued (waiting for #91 to land):\n- #{third.id} step three\n", text)
 
 
 class EpochGuardTests(unittest.TestCase):
