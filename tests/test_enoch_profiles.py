@@ -449,7 +449,9 @@ class EnochProfileTests(unittest.TestCase):
         runtime = _Runtime()
         with TemporaryDirectory() as temp, patch(
             "enoch.app.core._record_system_event"
-        ) as record_event:
+        ) as record_event, patch(
+            "enoch.app.extensions._record_system_event", record_event
+        ):
             chat = _Chat()
             app = EnochApplication(
                 load_identity(),
