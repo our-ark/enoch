@@ -519,11 +519,14 @@ class ReadOnlyResultTests(unittest.TestCase):
             self.assertEqual(result, "Queued #104.\n\nQueued the fix; nothing else is running.")
 
     def test_without_a_reply_read_only_results_are_still_shown(self):
+        # Expected messages reuse these values: descendants rename the agent in
+        # them, and a literal "\n\n<name>" would escape that rename.
         turn_error = ConversationTurnError("Enoch could not continue this conversation: timed out")
+        restarting = "Enoch is restarting."
         cases = {
             "turn error": (
                 [action("config"), turn_error], [ActionResult("Config dump", read_only=True)],
-                "Config dump\n\nEnoch could not continue this conversation: timed out",
+                "Config dump\n\n" + str(turn_error),
             ),
             "empty reply": (
                 [action("config"), "  "], [ActionResult("Config dump", read_only=True)], "Config dump",
@@ -540,8 +543,8 @@ class ReadOnlyResultTests(unittest.TestCase):
             ),
             "stop without a reply turn": (
                 [action("queue"), action("restart")],
-                [ActionResult("Queue dump", read_only=True), ActionResult("Enoch is restarting.", stop=True)],
-                "Queue dump\n\nEnoch is restarting.",
+                [ActionResult("Queue dump", read_only=True), ActionResult(restarting, stop=True)],
+                "Queue dump\n\n" + restarting,
             ),
         }
         for name, (replies, results, expected) in cases.items():
