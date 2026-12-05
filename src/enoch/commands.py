@@ -92,10 +92,27 @@ class CoreCommand:
     # One short line for the model's command index: "<syntax> - <summary>".
     # Empty means the help summary line is already enough.
     index: str = ""
+    # Argument forms that only inspect state. When the model runs one during a
+    # conversation turn, the output is an observation for the model, not a
+    # receipt for the human. A form is space-separated words: a literal
+    # subcommand, "<name>" for exactly one value, or a final "..." for any
+    # remaining words; "" is the bare command. Any other form keeps a receipt.
+    read_only_forms: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for form in self.read_only_forms:
+            if "..." in form.split()[:-1]:
+                raise ValueError(f"/{self.name} read-only form {form!r}: '...' must come last.")
 
     @property
     def command(self) -> str:
         return f"/{self.name}"
+
+    def is_read_only(self, argument: str) -> bool:
+        """Whether ``/<name> <argument>`` only inspects state; unlisted forms do not."""
+
+        words = argument.lower().split()
+        return any(_form_matches(form.lower().split(), words) for form in self.read_only_forms)
 
     def summary_line(self, prefix: str = "/") -> str:
         synopsis = f" {self.synopsis}" if self.synopsis else ""
@@ -110,6 +127,17 @@ class CoreCommand:
         if self.usage is not None:
             return self.usage(prefix)
         return self.summary_line(prefix)
+
+
+def _form_matches(form: list[str], words: list[str]) -> bool:
+    for position, token in enumerate(form):
+        if token == "...":
+            return True
+        if position >= len(words):
+            return False
+        if not (token.startswith("<") and token.endswith(">")) and token != words[position]:
+            return False
+    return len(form) == len(words)
 
 
 def status_message(
@@ -1301,6 +1329,7 @@ CORE_COMMANDS = (
     CoreCommand(
         "help", "help", "", "", "show this command list", _help_usage,
         index="[<command>|--all] - list commands, or show one command's full usage and subcommands",
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "start",
@@ -1310,6 +1339,7 @@ CORE_COMMANDS = (
         "show getting-started guidance",
         _start_usage,
         index="- show getting-started guidance (it does not start or restart the daemon)",
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "self",
@@ -1317,6 +1347,7 @@ CORE_COMMANDS = (
         "Common",
         "",
         "show Enoch's identity, role, ancestor, and mission",
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "mission",
@@ -1324,6 +1355,7 @@ CORE_COMMANDS = (
         "Common",
         "[text]",
         "show or update Enoch's mission",
+        read_only_forms=("",),
     ),
     CoreCommand(
         "status",
@@ -1331,14 +1363,17 @@ CORE_COMMANDS = (
         "Common",
         "",
         "show identity, model, local state, and chat setup",
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "quota", "quota", "Common", "[gpt|claude|all]",
         "show account quota remaining and reset times", quota_usage,
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "usage", "usage", "Common", "[today|7d]",
         "show runtime token usage by category and task", token_usage_help,
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "session", "session", "Common", "[new]",
@@ -1347,6 +1382,7 @@ CORE_COMMANDS = (
             "[new] - show the conversation session's turns and last turn input size, or start a "
             "fresh session with the next message"
         ),
+        read_only_forms=("",),
     ),
     CoreCommand(
         "do", "do", "Work", "<request>", "run work now instead of queueing it", _do_usage,
@@ -1364,6 +1400,7 @@ CORE_COMMANDS = (
             "retry <id> | show <id> - queue background work (--after: start once task <id>'s "
             "PR landed), or manage a task"
         ),
+        read_only_forms=("", "show", "show <id>"),
     ),
     CoreCommand(
         "queue",
@@ -1371,6 +1408,7 @@ CORE_COMMANDS = (
         "Work",
         "",
         "show running, queued, and recent task history",
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "board",
@@ -1383,6 +1421,7 @@ CORE_COMMANDS = (
             "[off | repost <interval> <count> | repost off|on|default] - pin a task board "
             "that stays up to date, with the PRs that need you"
         ),
+        read_only_forms=("repost",),
     ),
     CoreCommand("stop", "stop", "Work", "", "stop the currently running task"),
     CoreCommand(
@@ -1396,6 +1435,7 @@ CORE_COMMANDS = (
             "[p0|p1|p2] <request> | remove <id> | priority <id> p0|p1|p2 | promote <id> - "
             "save or manage deferred work for idle time"
         ),
+        read_only_forms=("",),
     ),
     CoreCommand(
         "cron", "cron", "Work", "", "show scheduled jobs", _cron_help_usage,
@@ -1403,6 +1443,7 @@ CORE_COMMANDS = (
             "every <interval> <request> | daily <HH:MM> <IANA timezone> <request> | "
             "pause|resume|run-now|show|cancel <id> - schedule recurring work; alone, list jobs"
         ),
+        read_only_forms=("", "show <id>"),
     ),
     CoreCommand(
         "ancestors",
@@ -1411,6 +1452,7 @@ CORE_COMMANDS = (
         "",
         "show ancestor chain and ancestor skills",
         lambda prefix: lineage_usage(prefix, command_name="ancestors"),
+        read_only_forms=("...",),
     ),
     CoreCommand(
         "inherit",
@@ -1423,6 +1465,7 @@ CORE_COMMANDS = (
             "[inbox | inspect <change_id> | <change_id> | ignore <change_id>] - scan "
             "direct-parent changes, or adapt or dismiss one"
         ),
+        read_only_forms=("inbox", "inspect <change_id>"),
     ),
     CoreCommand(
         "skills",
@@ -1430,6 +1473,7 @@ CORE_COMMANDS = (
         "Learn",
         "[agent-or-path]",
         "show declared skills",
+        read_only_forms=("", "<agent-or-path>"),
     ),
     CoreCommand(
         "learn",
@@ -1450,6 +1494,10 @@ CORE_COMMANDS = (
             "remove <id> [reason] | config ...] - inspect and manage self-evolution; approve "
             "hands a candidate to a normal task"
         ),
+        read_only_forms=(
+            "", "evidence", "evidence <source>", "candidates", "candidates all", "config",
+            "config theme", "config schedule",
+        ),
     ),
     CoreCommand(
         "config",
@@ -1461,6 +1509,10 @@ CORE_COMMANDS = (
         index=(
             "[profiles | profile | providers | provider | runtime | model | reasoning-effort | "
             "task-timeout | session-tokens | session-idle ...] - show or update local system settings"
+        ),
+        read_only_forms=(
+            "", "profile", "profiles", "provider", "providers", "runtime <provider>", "model",
+            "reasoning-effort", "task-timeout", "session-tokens", "session-idle",
         ),
     ),
     CoreCommand("doctor", "doctor", "System", "", "run local health checks"),
@@ -1475,6 +1527,7 @@ CORE_COMMANDS = (
             "[show <task-id> | cleanup <task-id> | discard <task-id> force] - inspect and manage "
             "task worktrees; discard permanently deletes uncommitted changes and the local branch"
         ),
+        read_only_forms=("", "list", "show <task-id>"),
     ),
     CoreCommand(
         "pr",
@@ -1487,6 +1540,7 @@ CORE_COMMANDS = (
             "[show|merge|cancel <review id or URL> | auto-merge on|off] - list and manage code "
             "reviews; see the review merge rules below"
         ),
+        read_only_forms=("", "list", "show <review>", "auto-merge"),
     ),
     CoreCommand(
         "update",
@@ -1499,6 +1553,7 @@ CORE_COMMANDS = (
             "[auto [on|off]] - update from the authoritative repository, run doctor, and restart "
             "once no task is running"
         ),
+        read_only_forms=("auto",),
     ),
     CoreCommand(
         "restart",

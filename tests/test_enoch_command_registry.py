@@ -9,6 +9,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from enoch.commands import (
     CORE_COMMANDS,
+    CoreCommand,
     core_command,
     core_command_names,
     help_message,
@@ -99,6 +100,81 @@ class CoreCommandRegistryTests(unittest.TestCase):
         self.assertIn("/evolve config feedback-batch <1-100>", usage)
         self.assertNotIn("/evolve list", usage)
         self.assertNotIn("/evolve mode", usage)
+
+
+class ReadOnlyFormTests(unittest.TestCase):
+    """Which model-run actions are inspections whose raw output the human never needs."""
+
+    READ_ONLY = {
+        "help": ("", "pr", "--all"),
+        "start": ("",),
+        "self": ("",),
+        "mission": ("",),
+        "status": ("",),
+        "quota": ("", "claude"),
+        "usage": ("", "7d"),
+        "session": ("",),
+        "task": ("", "show 5"),
+        "queue": ("",),
+        "board": ("repost",),
+        "backlog": ("",),
+        "cron": ("", "show 2"),
+        "ancestors": ("",),
+        "inherit": ("inbox", "inspect change-1"),
+        "skills": ("", "genesis"),
+        "evolve": ("", "evidence", "evidence feedback", "candidates", "candidates all", "config"),
+        "config": (
+            "", "model", "reasoning-effort", "profiles", "providers", "runtime codex",
+            "task-timeout", "session-tokens", "session-idle",
+        ),
+        "worktree": ("", "list", "show 3"),
+        "pr": ("", "list", "show 12", "SHOW https://example.com/pull/1", "auto-merge"),
+        "update": ("auto",),
+    }
+    STATE_CHANGING = {
+        "do": ("", "Fix it"),
+        "task": ("Fix the bug", "cancel 5", "retry 5", "resume all", "--after=3 Fix", "show 5 now"),
+        "stop": ("",),
+        "backlog": ("p1 later", "remove 3", "promote 3"),
+        "cron": ("every 1h check", "cancel 2", "pause 2", "run-now 2"),
+        "board": ("", "off", "repost 1h 10", "repost off"),
+        "session": ("new",),
+        "mission": ("Ship smaller changes",),
+        "inherit": ("", "change-1", "ignore change-1"),
+        "learn": ("skill from agent",),
+        "evolve": ("scan", "propose", "brainstorm", "approve c1", "remove c1", "config mode co-evolve"),
+        "config": (
+            "model gpt-5", "reasoning-effort xhigh", "task-timeout 20m", "profile research",
+            "provider chat telegram", "runtime codex executable auto", "session-idle 2h",
+        ),
+        "doctor": ("",),
+        "worktree": ("cleanup 3", "discard 3 force"),
+        "pr": ("merge 12", "cancel 12", "auto-merge on", "auto-merge off"),
+        "update": ("", "auto on", "auto off"),
+        "restart": ("", "wait", "force", "cancel"),
+    }
+
+    def test_inspection_forms_are_read_only(self) -> None:
+        for name, arguments in self.READ_ONLY.items():
+            for argument in arguments:
+                with self.subTest(command=name, argument=argument):
+                    self.assertTrue(core_command(name).is_read_only(argument))
+
+    def test_state_changing_forms_keep_receipts(self) -> None:
+        for name, arguments in self.STATE_CHANGING.items():
+            for argument in arguments:
+                with self.subTest(command=name, argument=argument):
+                    self.assertFalse(core_command(name).is_read_only(argument))
+
+    def test_unclassified_commands_default_to_a_receipt(self) -> None:
+        command = CoreCommand("probe", "probe", "", "", "probe")
+        for argument in ("", "show 1", "anything at all"):
+            with self.subTest(argument=argument):
+                self.assertFalse(command.is_read_only(argument))
+
+    def test_ellipsis_must_end_a_read_only_form(self) -> None:
+        with self.assertRaises(ValueError):
+            CoreCommand("probe", "probe", "", "", "probe", read_only_forms=("... show",))
 
 
 if __name__ == "__main__":

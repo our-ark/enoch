@@ -13,6 +13,7 @@ from enoch.prompt_append import (
     MEMORY_REQUEST_START,
     TASK_REGRESSION_END,
     TASK_REGRESSION_START,
+    conversation_session_instructions,
     extract_edit_request,
     extract_memory_requests,
     extract_task_regression_signals,
@@ -50,6 +51,18 @@ class EnochPromptAppendTests(unittest.TestCase):
         self.assertIn("!help <command>", prompt)
         self.assertIn("use a direct command", prompt)
         self.assertNotIn("use /do", prompt)
+
+    def test_conversation_instructions_ask_for_short_self_contained_answers(self) -> None:
+        instructions = conversation_session_instructions()
+
+        self.assertIn(
+            "Results of read-only actions are not shown to the human, so your reply must include "
+            "the answer itself",
+            instructions,
+        )
+        self.assertIn("Match the answer's length to the question", instructions)
+        self.assertIn("one or two short lines with just the answer", instructions)
+        self.assertIn("give details only when asked", instructions)
 
     def test_work_request_prompt_allows_complete_jobs(self) -> None:
         prompt = work_request_prompt("Update README.")
