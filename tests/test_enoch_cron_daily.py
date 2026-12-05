@@ -287,7 +287,7 @@ class DailyCronApplicationTests(unittest.TestCase):
                         return occurrences
 
                     with patch("enoch.cron._utc_now", return_value=current):
-                        with patch("enoch.app.core.claim_due_cron_jobs", side_effect=claim_then_pause):
+                        with patch("enoch.app.scheduling.claim_due_cron_jobs", side_effect=claim_then_pause):
                             self.assertEqual(app._enqueue_due_cron_jobs(), ())
                         paused = find_cron_job(job.id, root)
                         self.assertEqual(task_queue_status(root).pending_count, 0)
@@ -366,7 +366,7 @@ class DailyCronApplicationTests(unittest.TestCase):
 
         with (
             patch("enoch.cron._utc_now", return_value=datetime.fromisoformat(job.next_run_at)),
-            patch("enoch.app.core.claim_due_cron_jobs", side_effect=claim_then_cancel),
+            patch("enoch.app.scheduling.claim_due_cron_jobs", side_effect=claim_then_cancel),
         ):
             self.assertEqual(self.app._enqueue_due_cron_jobs(), ())
         self.assertEqual(task_queue_status(self.root).pending_count, 0)
@@ -383,7 +383,7 @@ class DailyCronApplicationTests(unittest.TestCase):
             request_cron_job_run(job.id, self.root)
             current, = claim_due_cron_jobs(self.root)
             with (
-                patch("enoch.app.core.claim_due_cron_jobs", return_value=stale),
+                patch("enoch.app.scheduling.claim_due_cron_jobs", return_value=stale),
                 patch.object(self.app.workflow, "enqueue", wraps=self.app.workflow.enqueue) as enqueue,
             ):
                 self.assertEqual(self.app._enqueue_due_cron_jobs(), ())
@@ -410,7 +410,7 @@ class DailyCronApplicationTests(unittest.TestCase):
         job = daily(self.root)
         due = datetime(2026, 9, 16, 1, tzinfo=timezone.utc)
         with patch("enoch.cron._utc_now", return_value=due):
-            with patch("enoch.app.core.record_cron_task", side_effect=OSError("crash before ack")):
+            with patch("enoch.app.scheduling.record_cron_task", side_effect=OSError("crash before ack")):
                 with self.assertRaises(OSError):
                     self.app._enqueue_due_cron_jobs()
             first, = task_queue_status(self.root).pending
