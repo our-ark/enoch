@@ -103,6 +103,7 @@ from enoch.app.core import (
 )
 from enoch.application import ApplicationPresentation
 from enoch.app import core as telegram
+from enoch.app.task_commands import _reconciled_retry_result
 from enoch.app.updates import _record_direct_action
 from enoch.channel import (
     MAX_IMAGE_BYTES as MAX_TELEGRAM_IMAGE_BYTES,
@@ -1709,7 +1710,7 @@ class EnochTelegramTests(unittest.TestCase):
             )
 
             with patch(
-                "enoch.app.core._latest_direct_action_result_for_task",
+                "enoch.app.task_commands._latest_direct_action_result_for_task",
                 return_value=existing_result,
             ):
                 with patch.object(bot, "_maybe_start_task_worker"):
@@ -1753,10 +1754,10 @@ class EnochTelegramTests(unittest.TestCase):
         )
 
         with patch(
-            "enoch.app.core._latest_direct_action_result_for_task",
+            "enoch.app.task_commands._latest_direct_action_result_for_task",
             return_value="",
         ):
-            result, reviews = telegram._reconciled_retry_result(
+            result, reviews = _reconciled_retry_result(
                 job,
                 ROOT,
                 review=review,

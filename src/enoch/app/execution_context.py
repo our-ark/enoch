@@ -4,6 +4,7 @@ from contextvars import ContextVar
 
 from enoch.app.models import WorkStatusMessage
 from enoch.prompt_append import TaskRegressionSignal
+from enoch.providers.contracts import MessageId
 
 
 CURRENT_WORK_STATUS: ContextVar[WorkStatusMessage | None] = ContextVar(
@@ -25,6 +26,14 @@ CURRENT_REGRESSION_SIGNALS: ContextVar[tuple[TaskRegressionSignal, ...]] = Conte
     default=(),
 )
 CURRENT_EVENT_KEY: ContextVar[str] = ContextVar("enoch_event_key", default="")
+CURRENT_THREAD_ID: ContextVar[MessageId | None] = ContextVar(
+    "enoch_thread_id", default=None
+)
+# True while a conversation action runs a command: its result is the receipt
+# the agent reads, so queued work must name its task id there.
+CURRENT_CONVERSATION_ACTION: ContextVar[bool] = ContextVar(
+    "enoch_conversation_action", default=False
+)
 
 
 def event_idempotency_key(purpose: str) -> str:
