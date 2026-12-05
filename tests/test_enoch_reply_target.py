@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "libraries" / "provider-kit" / "src"))
 
-from enoch.app import core
+from enoch.app import conversation_turns
 from enoch.app.conversation import ACTION_END, ACTION_START
 from enoch.app.core import EnochApplication, TaskContextSnapshot
 from enoch.app.task_board import TaskBoardState, save_task_board_state
@@ -225,13 +225,13 @@ class _AppTestCase(unittest.TestCase):
         # The conversation request (message plus reply context) as built in
         # _natural_with_session, before startup context or wrapper blocks.
         self.requests: list[str] = []
-        turn_prompt = core.conversation_turn_prompt
+        turn_prompt = conversation_turns.conversation_turn_prompt
 
         def capture(message, **kwargs):
             self.requests.append(message)
             return turn_prompt(message, **kwargs)
 
-        capture_patch = patch("enoch.app.core.conversation_turn_prompt", side_effect=capture)
+        capture_patch = patch("enoch.app.conversation_turns.conversation_turn_prompt", side_effect=capture)
         capture_patch.start()
         self.addCleanup(capture_patch.stop)
 

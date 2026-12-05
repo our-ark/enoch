@@ -328,7 +328,7 @@ class ReplyAfterQueuedWorkTests(unittest.TestCase):
                 with patch.object(app, "_task", return_value="Queued task #8.") as task, \
                      patch.object(app, "_do") as do, patch.object(app, "_restart_from_chat") as restart, \
                      patch.object(app, "_maybe_start_task_worker"), \
-                     patch("enoch.app.core._record_system_event") as record:
+                     patch("enoch.app.conversation_turns._record_system_event") as record:
                     app.handle_event(_event("Fix the bug", "discard"))
                 task.assert_called_once()
                 do.assert_not_called()
@@ -346,7 +346,7 @@ class ReplyAfterQueuedWorkTests(unittest.TestCase):
                 app, runtime, chat = self._app(temp, [action("task", "Fix the bug"), failure])
                 with patch.object(app, "_task", return_value="Queued task #9.") as task, \
                      patch.object(app, "_maybe_start_task_worker"), \
-                     patch("enoch.app.core._record_system_event") as record:
+                     patch("enoch.app.conversation_turns._record_system_event") as record:
                     event = _event("Fix the bug", "failed-reply")
                     app.handle_event(event)
                     app.handle_event(event)

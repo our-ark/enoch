@@ -34,6 +34,9 @@ CURRENT_THREAD_ID: ContextVar[MessageId | None] = ContextVar(
 CURRENT_CONVERSATION_ACTION: ContextVar[bool] = ContextVar(
     "enoch_conversation_action", default=False
 )
+CURRENT_OUTPUT_REJECTIONS: ContextVar[int] = ContextVar(
+    "enoch_output_rejections", default=0
+)
 
 
 def event_idempotency_key(purpose: str) -> str:
