@@ -4545,7 +4545,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Ancestor commands:", client.sent[0][1])
         self.assertIn("/inherit", client.sent[0][1])
 
-    @patch("enoch.app.core.resolve_lineage")
+    @patch("enoch.app.inheritance.resolve_lineage")
     def test_ancestors_reports_resolution_warnings(self, resolve_lineage: MagicMock) -> None:
         resolve_lineage.return_value = LineageResolution(
             ancestors=(AncestorLink(name="Enoch", repo="our-ark/enoch", branch="main", depth=1),),
@@ -4564,7 +4564,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Ancestor commands:", client.sent[0][1])
 
     @patch(
-        "enoch.app.core.inherit_command",
+        "enoch.app.inheritance.inherit_command",
         return_value="Direct parent inheritance inbox.\nour-ark/enoch#32",
     )
     def test_inherit_inbox_is_read_only(self, inherit_command: MagicMock) -> None:
@@ -4575,7 +4575,7 @@ class EnochTelegramTests(unittest.TestCase):
 
             with (
                 patch.object(bot, "_reconcile_lineage_adoptions") as reconcile,
-                patch("enoch.app.core.refresh_lineage_inbox") as refresh,
+                patch("enoch.app.inheritance.refresh_lineage_inbox") as refresh,
                 patch.object(bot, "_respond_isolated_evidence_turn") as assess,
             ):
                 _handle_update(bot, _message_update(chat_id=42, text="/inherit inbox"))
@@ -4629,7 +4629,7 @@ class EnochTelegramTests(unittest.TestCase):
 
             with (
                 patch.object(bot, "_reconcile_lineage_adoptions"),
-                patch("enoch.app.core.refresh_lineage_inbox", return_value=report),
+                patch("enoch.app.inheritance.refresh_lineage_inbox", return_value=report),
                 patch.object(
                     bot,
                     "_run_lineage_assessment_worker",
