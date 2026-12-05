@@ -310,9 +310,9 @@ per category, the top tasks by input tokens, and the average conversation turn.
 Each task's final message ends with a `Tokens: … in (…% cached) · … out` line,
 and the task board shows a rounded `Today:` line just above the quota line.
 
-`/usage` ends with a short **Human attention** section for the same period. One
-human should be able to run several specialist agents, so the bottleneck is the
-human's attention; the section shows whether work moves forward on its own:
+`/usage` ends with a short **Human attention** section for the same period. For
+a persistent agent, the bottleneck is the human's attention; the section shows
+whether work moves forward on its own:
 
 ```text
 Human attention, last 7 days:
