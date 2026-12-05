@@ -8,7 +8,8 @@ Genesis does today. The other is to extend a small seed through shared
 libraries and extension points. The document describes what the code supports
 today and proposes a direction. The maintainer leans toward the extension
 model, but no implementation decision has been made. The role model in
-section 2 matches the one in the [strategy](strategy.md).
+section 2 matches the one in the [strategy](strategy.md); both describe the
+organization stage, which is not Enoch's current scope.
 
 ## 1. Problem: full-body inheritance behaves like a fork
 
@@ -54,6 +55,11 @@ it just to make an agent.
 
 ## 2. Four roles
 
+**Scope note.** The roles, seed agents and multiple specialist agents in this
+section apply only once Enoch is deployed in an organization. That is a future
+stage, not current scope: for now Enoch is a single persistent agent and its
+mission is unchanged (see the [strategy](strategy.md) status).
+
 This document and the [strategy](strategy.md) use the same four roles and the
 same names: Agent Architect, Agent Creator, Agent Builder and Agent User. The
 short forms Architect, Creator, Builder and User refer to the same roles. Each
@@ -79,7 +85,8 @@ role is defined by what it owns and maintains, not by skill or creativity.
   engineering and is usually held by a small team in each organization.
 - **The Agent Builder grows and manages several specialist agents** across
   domains, each built on a seed through extensions rather than a body fork.
-  This is the core target role of the [strategy](strategy.md).
+  This is the core target role of the organization-stage
+  [strategy](strategy.md).
 - **Users are not passive.** A memory-bearing agent keeps changing as its
   User gives feedback, corrects memory and adjusts configuration. This is
   human-agent co-evolution, so the Agent User role is "shaping an agent
@@ -249,8 +256,9 @@ multiply version skew and make behavior hard to trace.
 - Evolve the depth-2 descent check toward an extension-compatibility check, in
   which CI builds a sample extended agent against the seed under test. The
   portable-install test, which installs independent provider, profile and
-  extension wheels, is a starting point. The [strategy](strategy.md) lowers
-  the priority of multi-generation descent; CI settings are unchanged for now.
+  extension wheels, is a starting point. The organization-stage
+  [strategy](strategy.md), which is not current scope, would lower the
+  priority of multi-generation descent; CI settings are unchanged for now.
 - Split `src/enoch/app/core.py` (about 9,000 lines) along extension points.
 - Add a contribute-back path for generic extensions and lessons.
 
