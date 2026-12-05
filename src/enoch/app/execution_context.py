@@ -24,3 +24,4 @@ CURRENT_REGRESSION_SIGNALS: ContextVar[tuple[TaskRegressionSignal, ...]] = Conte
     "enoch_regression_signals",
     default=(),
 )
+CURRENT_EVENT_KEY: ContextVar[str] = ContextVar("enoch_event_key", default="")

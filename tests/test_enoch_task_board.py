@@ -1064,7 +1064,9 @@ class TaskBoardRefreshTests(unittest.TestCase):
         backlog_path(self.root).write_text("{not json", encoding="utf-8")
         self.status = _status(pending=(_job(4, "New work"),))
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._refresh_task_board()
 
         record.assert_not_called()
@@ -1158,7 +1160,9 @@ class TaskBoardRefreshTests(unittest.TestCase):
         )
         task_board_path(self.root).write_text("{not json", encoding="utf-8")
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._refresh_task_board()
             self.app._refresh_task_board()
 
@@ -1320,7 +1324,9 @@ class TaskBoardRefreshTests(unittest.TestCase):
         self.status = _status(pending=(_job(4, "New work"),))
         with patch.object(
             self.app.quota_warnings, "latest_snapshot", side_effect=RuntimeError("boom"),
-        ), patch("enoch.app.core._record_system_event") as record:
+        ), patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._refresh_task_board()
 
         record.assert_not_called()
@@ -1419,7 +1425,9 @@ class TaskBoardRepostTests(unittest.TestCase):
         self._set_count(11)
         now = self._later(hours=1, minutes=1)
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._maybe_repost_task_board(now)
         state = load_task_board_state(self.root)
 
@@ -1505,7 +1513,9 @@ class TaskBoardRepostTests(unittest.TestCase):
         self._post_board()
         self._set_count(11)
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._maybe_repost_task_board(self._later(hours=2))
         state = load_task_board_state(self.root)
 
@@ -1522,7 +1532,9 @@ class TaskBoardRepostTests(unittest.TestCase):
         self._post_board()
         self._set_count(11)
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._maybe_repost_task_board(self._later(hours=2))
             self.app._maybe_repost_task_board(self._later(hours=4))
         state = load_task_board_state(self.root)
@@ -1540,7 +1552,9 @@ class TaskBoardRepostTests(unittest.TestCase):
         self._set_count(11)
         self.chat.send_error = "Too Many Requests"
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._maybe_repost_task_board(self._later(hours=2))
             self.app._maybe_repost_task_board(self._later(hours=4))
         state = load_task_board_state(self.root)
@@ -1672,8 +1686,10 @@ class TaskBoardRepostTests(unittest.TestCase):
 
         self._post_board()
         with patch(
-            "enoch.app.core.board_repost_settings", side_effect=RuntimeError("boom"),
-        ), patch("enoch.app.core._record_system_event") as record:
+            "enoch.app.board.board_repost_settings", side_effect=RuntimeError("boom"),
+        ), patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app.run_once()
             self.app.run_once()
 
@@ -1770,7 +1786,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.chat.edit_error = NOT_MODIFIED
         self._change()
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh()
             self._refresh(seconds=30)
         state = load_task_board_state(self.root)
@@ -1785,7 +1803,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.app._task_board_command("")
         self._change()
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.chat.edit_error = TIMEOUT
             for second in range(4):
                 self._refresh(seconds=second)
@@ -1817,7 +1837,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self._change()
         self.chat.edit_error = FLOOD
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh()
             self._refresh(seconds=10)
             self._refresh(seconds=29)
@@ -1842,7 +1864,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.chat.edit_error = NOT_FOUND
         self._change()
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh()
         state = load_task_board_state(self.root)
 
@@ -1865,7 +1889,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
 
         # The fresh board disappears too: no second board inside the interval.
         self._change()
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh(minutes=1)
             self._change()
             self._refresh(minutes=5)
@@ -1891,7 +1917,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.chat.edit_error = BARE_FAILURE
         self._change()
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh()
             self._refresh(seconds=30)
             state = load_task_board_state(self.root)
@@ -1914,7 +1942,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.chat.send_error = "Telegram API call sendMessage failed: network error (TimeoutError: timed out)."
         self._change()
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh()
             self._refresh(minutes=5)
             self._refresh(minutes=11)
@@ -1983,7 +2013,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.chat.on_silent_send = lambda: self.app._task_board_command("off")
         self._change()
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self._refresh()
         state = load_task_board_state(self.root)
 
@@ -2032,7 +2064,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.app._task_board_command("")
         update_task_board_state(self.root, messages_since_board=11)
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._maybe_repost_task_board(self.now + timedelta(hours=2))
 
         self.assertEqual(self.chat.calls, [("unpin", 42, 1), ("delete", 42, 1)])
@@ -2045,7 +2079,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         update_task_board_state(self.root, messages_since_board=11)
         self.chat.delete_error = "Bad Request: message can't be deleted for everyone"
 
-        with patch("enoch.app.core._record_system_event") as record:
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ):
             self.app._maybe_repost_task_board(self.now + timedelta(hours=2))
             reply = self.app._task_board_command("")
 
@@ -2070,7 +2106,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
                 update_task_board_state(self.root, messages_since_board=11)
                 self.app._task_board_repost_checked_at = None
 
-                with patch("enoch.app.core._record_system_event") as record:
+                with patch("enoch.app.core._record_system_event") as record, patch(
+                    "enoch.app.board._record_system_event", record
+                ):
                     self.app._maybe_repost_task_board(self.now + timedelta(hours=2))
 
                 self.assertEqual(
@@ -2113,7 +2151,9 @@ class TaskBoardSelfHealingTests(unittest.TestCase):
         self.assertNotIsInstance(chat, MessageUnpinProvider)
         self.app._task_board_command("")
 
-        with patch("enoch.app.core._record_system_event") as record, patch.object(
+        with patch("enoch.app.core._record_system_event") as record, patch(
+            "enoch.app.board._record_system_event", record
+        ), patch.object(
             self.app.effect_fence, "run_authorized", wraps=self.app.effect_fence.run_authorized,
         ) as fenced:
             reply = self.app._task_board_command("")

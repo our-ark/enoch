@@ -512,7 +512,9 @@ class ApplicationUsageTests(unittest.TestCase):
             reply = self.app._respond_isolated_evidence_turn(42, "prompt", phase="scan")
 
         self.assertIn("Reply about", reply)
-        with patch("enoch.app.core.load_usage_report", side_effect=RuntimeError("disk")):
+        with patch(
+            "enoch.app.core.load_usage_report", side_effect=RuntimeError("disk"),
+        ) as report, patch("enoch.app.board.load_usage_report", report):
             self.assertEqual(self.app._task_board_usage_line(), "")
             self.assertIn("could not read the usage ledger", self.app._usage_command(""))
 
