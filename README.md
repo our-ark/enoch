@@ -642,10 +642,11 @@ Passing the normal core suite alone is not this recursive compatibility check.
 The trade-offs between full-body descent and extending Enoch as a dependency,
 and a proposal for layered extension, are recorded in
 [`docs/agent-inheritance-and-extension.md`](docs/agent-inheritance-and-extension.md)
-(discussion only, not implemented). The strategic direction recorded on
-2026-11-29, including a proposed mission and the Agent Architect, Creator,
-Builder and User roles that both documents share, is in
-[`docs/strategy.md`](docs/strategy.md).
+(discussion only, not implemented). The direction for when Enoch is deployed
+in an organization, including a proposed mission and the Agent Architect,
+Creator, Builder and User roles that both documents share, is in
+[`docs/strategy.md`](docs/strategy.md). It is not current scope: for now Enoch
+is a single persistent agent and its mission is unchanged.
 
 ## Provenance
 
