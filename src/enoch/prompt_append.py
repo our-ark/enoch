@@ -175,6 +175,10 @@ def _conversation_block(command_prefix: str) -> str:
         "not completed. Do not repeat an accepted operation. Do not claim a capability is unavailable "
         "without checking the active operations. An already merged review needs no second merge; "
         "remote merge state, local checkout, installed package, and running process are separate facts.\n"
+        "Results of read-only actions are not shown to the human, so your reply must include the answer "
+        "itself; actions that change state still show a short receipt. Match the answer's length to the "
+        "question: for a simple question, reply in one or two short lines with just the answer; give "
+        "details only when asked.\n"
         f"Commands such as {command_prefix}do and {command_prefix}status remain optional shortcuts."
     )
 

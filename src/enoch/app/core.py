@@ -2273,12 +2273,15 @@ class EnochApplication(
             _CURRENT_EVENT_KEY.reset(token)
         if reply is None:
             return ActionResult(f"Unknown operation {action.command!r}. Inspect help and choose a registered operation.")
+        read_only = self._conversation_action_read_only(command, action.argument)
         # Work reports progress through its own task status message, then the
         # model gets one no-action turn to answer the human. Restarts must happen
         # after the current reply rather than another inference turn.
-        queued = action.command == "do" or (action.command == "task" and bool(action.argument))
+        queued = not read_only and (
+            action.command == "do" or (action.command == "task" and bool(action.argument))
+        )
         if self._restart_after_reply:
-            return ActionResult(reply, stop=True)
+            return ActionResult(reply, stop=True, read_only=read_only)
         if queued:
             # Queued work should not wait for the reply turn; the poll loop retries
             # if this early start fails, so never turn accepted work into a failure.
@@ -2290,7 +2293,16 @@ class EnochApplication(
                 _record_system_event("task_worker_start_failed", self.root, status="failed", details={
                     "error": str(error), "error_type": type(error).__name__,
                 })
-        return ActionResult(reply, stop=queued, then_reply=queued)
+        return ActionResult(reply, stop=queued, then_reply=queued, read_only=read_only)
+
+    def _conversation_action_read_only(self, command: str, argument: str) -> bool:
+        """Only core commands declare read-only forms; profile, extension and
+        unknown commands keep their receipt."""
+
+        if self.profile.command(command) is not None or self._extension_command(command) is not None:
+            return False
+        spec = core_command(command)
+        return spec is not None and spec.is_read_only(argument)
 
     def _do(self, chat_id: ConversationId, text: str) -> str:
         command, argument = _parse_chat_command(text)

@@ -16,6 +16,7 @@ from enoch.identity import load_identity
 from enoch.profiles import AgentProfile, CommandSpec
 from enoch.providers import AuthorizationDecision, ChatEvent, ForgeProviderError
 from enoch.providers.contracts import AgentRuntimeTimedOut
+from enoch.state import StateCorruptionError
 from our_ark_provider_kit import IndependentReviewFixture, RepositoryRevision, ReviewSubmission
 from tests.test_enoch_application import _Chat, _Runtime, _event
 
@@ -125,7 +126,10 @@ class ConversationTests(unittest.TestCase):
             with patch.object(app, "_status", return_value="Actual status") as status:
                 result = app._natural("room-1", "看一下状态")
             status.assert_called_once()
-            self.assertIn("Actual status", result)
+            # The model saw the status; the human gets its answer, not the raw output.
+            self.assertIn("Actual status", runtime.respond.call_args_list[-1].args[1])
+            self.assertNotIn("Actual status", result)
+            self.assertIn("Status checked", result)
             self.assertNotIn(ACTION_START, result)
 
     def test_unlocked_or_wrong_conversation_cannot_execute(self):
@@ -467,7 +471,186 @@ class ReplyAfterQueuedWorkTests(unittest.TestCase):
             self.assertEqual(len(prompts), 2)
             self.assertNotIn(REPLY_AFTER_WORK, prompts[1])
             self.assertIn("Continue only the user's requested work.", prompts[1])
-            self.assertEqual(chat.sent[-1][1], "Actual status\n\nEverything is healthy.")
+            self.assertIn("Actual status", prompts[1])
+            self.assertEqual(chat.sent[-1][1], "Everything is healthy.")
+
+
+class ReadOnlyResultTests(unittest.TestCase):
+    """Inspection output is the model's observation; the human gets the model's answer."""
+
+    def run_turns(self, temp, replies, results, name="read-only"):
+        journal = ConversationJournal(Path(temp), name)
+        respond = Mock(side_effect=replies)
+        result = run_conversation(journal=journal, respond=respond, execute=Mock(side_effect=results),
+                                  persist=_persist)
+        return result, respond, journal
+
+    def test_read_only_results_reach_the_model_and_journal_but_not_the_reply(self):
+        with TemporaryDirectory() as temp:
+            dump = "Enoch config:\n- Reasoning effort: xhigh"
+            result, respond, journal = self.run_turns(
+                temp, [action("config"), "Yes, xhigh."], [ActionResult(dump, read_only=True)],
+            )
+            self.assertEqual(result, "Yes, xhigh.")
+            feedback = respond.call_args_list[1].args[0]
+            self.assertIn("Reasoning effort: xhigh", feedback)
+            self.assertNotIn("read_only", feedback)
+            step = journal.read()[0]
+            self.assertEqual(step["result"], dump)
+            self.assertTrue(step["read_only"])
+
+    def test_state_changes_and_unclassified_results_keep_their_receipt(self):
+        with TemporaryDirectory() as temp:
+            result, _, _ = self.run_turns(
+                temp, [action("queue"), action("config", "task-timeout 20m"), action("paper"), "Done."],
+                [ActionResult("Queue dump", read_only=True), ActionResult("Task timeout set to 20m."),
+                 ActionResult("Paper result")],
+            )
+            self.assertEqual(result, "Task timeout set to 20m.\n\nPaper result\n\nDone.")
+
+    def test_reply_after_work_keeps_only_the_work_receipt(self):
+        with TemporaryDirectory() as temp:
+            result, respond, _ = self.run_turns(
+                temp, [action("queue"), action("task", "Fix"), "Queued the fix; nothing else is running."],
+                [ActionResult("Queue dump", read_only=True),
+                 ActionResult("Queued #104.", stop=True, then_reply=True)],
+            )
+            self.assertIn("Queue dump", respond.call_args_list[2].args[0])
+            self.assertEqual(result, "Queued #104.\n\nQueued the fix; nothing else is running.")
+
+    def test_without_a_reply_read_only_results_are_still_shown(self):
+        turn_error = ConversationTurnError("Enoch could not continue this conversation: timed out")
+        cases = {
+            "turn error": (
+                [action("config"), turn_error], [ActionResult("Config dump", read_only=True)],
+                "Config dump\n\nEnoch could not continue this conversation: timed out",
+            ),
+            "empty reply": (
+                [action("config"), "  "], [ActionResult("Config dump", read_only=True)], "Config dump",
+            ),
+            "failed reply after work": (
+                [action("queue"), action("task", "Fix"), RuntimeError("runtime down")],
+                [ActionResult("Queue dump", read_only=True),
+                 ActionResult("Queued #7.", stop=True, then_reply=True)],
+                "Queue dump\n\nQueued #7.",
+            ),
+            "action limit": (
+                [action("status")] * (MAX_ACTIONS + 1), [ActionResult("Status dump", read_only=True)] * MAX_ACTIONS,
+                "Status dump\n\nReached the action limit for this message. Remaining work has not been executed.",
+            ),
+            "stop without a reply turn": (
+                [action("queue"), action("restart")],
+                [ActionResult("Queue dump", read_only=True), ActionResult("Enoch is restarting.", stop=True)],
+                "Queue dump\n\nEnoch is restarting.",
+            ),
+        }
+        for name, (replies, results, expected) in cases.items():
+            with self.subTest(name), TemporaryDirectory() as temp:
+                result, _, journal = self.run_turns(temp, replies, results, name)
+                self.assertEqual(result, expected)
+                # A retried inbox event rebuilds the same message from the journal.
+                again = Mock()
+                replay = run_conversation(journal=journal, respond=again, execute=Mock(), persist=_persist)
+                again.assert_not_called()
+                self.assertEqual(replay, expected)
+
+    def test_interrupted_action_still_shows_earlier_read_only_results(self):
+        with TemporaryDirectory() as temp:
+            journal = ConversationJournal(Path(temp), "interrupted")
+            journal.plan(0, action("queue"))
+            journal.update(0, state="done", result="Queue dump", read_only=True)
+            journal.plan(1, action("task", "cancel 5"))
+            journal.update(1, state="running")
+            execute, respond = Mock(), Mock()
+            result = run_conversation(journal=journal, respond=respond, execute=execute, persist=_persist)
+            execute.assert_not_called()
+            respond.assert_not_called()
+            self.assertTrue(result.startswith("Queue dump\n\nAn action was interrupted"))
+
+    def test_results_default_to_a_visible_receipt(self):
+        self.assertFalse(ActionResult("Anything").read_only)
+        with TemporaryDirectory() as temp:
+            journal = ConversationJournal(Path(temp), "legacy")
+            # A journal written before read_only existed keeps its receipts.
+            journal.plan(0, action("queue"))
+            journal.update(0, state="done", result="Queue dump", stop=False)
+            result = run_conversation(journal=journal, respond=Mock(return_value="Answer."),
+                                      execute=Mock(), persist=_persist)
+            self.assertEqual(result, "Queue dump\n\nAnswer.")
+
+    def test_journal_rejects_invalid_flags(self):
+        for field in ("read_only", "failed"):
+            with self.subTest(field=field), TemporaryDirectory() as temp:
+                journal = ConversationJournal(Path(temp), field)
+                journal.plan(0, action("queue"))
+                journal.update(0, **{field: "yes"})
+                with self.assertRaises(StateCorruptionError):
+                    journal.read()
+
+
+class ReadOnlyActionAppTests(unittest.TestCase):
+    def _app(self, temp, replies, **kwargs):
+        runtime = _Runtime()
+        runtime.respond = Mock(side_effect=replies)
+        chat = _Chat()
+        return EnochApplication(load_identity(), Path(temp), chat, runtime=runtime, **kwargs), runtime, chat
+
+    def test_config_lookup_sends_only_the_answer(self):
+        with TemporaryDirectory() as temp:
+            app, runtime, chat = self._app(temp, [action("config"), "是，xhigh。"])
+            app.handle_event(_event("现在effort是xhigh吗", "effort"))
+            self.assertEqual(chat.sent[-1][1], "是，xhigh。")
+            self.assertIn("Enoch config:", runtime.respond.call_args_list[1].args[1])
+
+    def test_setting_change_keeps_its_receipt(self):
+        with TemporaryDirectory() as temp:
+            app, _, chat = self._app(temp, [action("config", "task-timeout 20m"), "Done."])
+            app.handle_event(_event("把任务超时改成20分钟", "timeout"))
+            delivered = chat.sent[-1][1]
+            self.assertTrue(delivered.startswith("Task timeout set to 20m."))
+            self.assertTrue(delivered.endswith("Done."))
+
+    def test_direct_slash_command_still_shows_full_output(self):
+        with TemporaryDirectory() as temp:
+            app, runtime, chat = self._app(temp, [])
+            app.handle_event(_event("/config", "direct"))
+            runtime.respond.assert_not_called()
+            self.assertIn("Enoch config:", chat.sent[-1][1])
+            self.assertIn("- Task timeout:", chat.sent[-1][1])
+
+    def test_task_show_is_an_inspection_not_queued_work(self):
+        with TemporaryDirectory() as temp:
+            app, runtime, chat = self._app(temp, [action("task", "show 3"), "Task 3 finished."])
+            with patch.object(app, "_show_task", return_value="Task #3 details") as show, \
+                 patch.object(app, "_maybe_start_task_worker") as worker:
+                app.handle_event(_event("3号任务怎么样了", "show"))
+            show.assert_called_once()
+            worker.assert_not_called()
+            second = runtime.respond.call_args_list[1].args[1]
+            self.assertNotIn(REPLY_AFTER_WORK, second)
+            self.assertIn("Task #3 details", second)
+            self.assertEqual(chat.sent[-1][1], "Task 3 finished.")
+
+    def test_only_core_read_only_forms_are_hidden(self):
+        with TemporaryDirectory() as temp:
+            app, _, _ = self._app(
+                temp, [],
+                profile=AgentProfile(name="research", commands=(CommandSpec(
+                    "sources", "list research sources", lambda ctx: "Sources listed",
+                ),)),
+                extensions=(AgentExtension(name="papers", commands=(ExtensionCommandSpec(
+                    "paper", "inspect papers", lambda ctx: "Paper result",
+                ),)),),
+            )
+            event = _event("check", "classify")
+            with patch.object(app, "_status", return_value="Actual status"):
+                self.assertTrue(app._execute_conversation_action(event, ConversationAction("status"), 0).read_only)
+            for command, argument in (("sources", "list"), ("paper", ""), ("shell", "ls")):
+                with self.subTest(command=command):
+                    result = app._execute_conversation_action(event, ConversationAction(command, argument), 0)
+                    self.assertFalse(result.read_only)
+            self.assertTrue(app._conversation_action_read_only("/config", "reasoning-effort"))
+            self.assertFalse(app._conversation_action_read_only("/config", "reasoning-effort xhigh"))
 
 
 if __name__ == "__main__":
