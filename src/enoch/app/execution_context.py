@@ -25,3 +25,11 @@ CURRENT_REGRESSION_SIGNALS: ContextVar[tuple[TaskRegressionSignal, ...]] = Conte
     default=(),
 )
 CURRENT_EVENT_KEY: ContextVar[str] = ContextVar("enoch_event_key", default="")
+
+
+def event_idempotency_key(purpose: str) -> str:
+    event_key = CURRENT_EVENT_KEY.get().strip()
+    normalized_purpose = " ".join(purpose.split())
+    if not event_key or not normalized_purpose:
+        return ""
+    return f"chat:{event_key}:{normalized_purpose}"
