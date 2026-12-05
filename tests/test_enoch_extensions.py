@@ -969,7 +969,7 @@ class EnochExtensionTests(unittest.TestCase):
             ),
         )
         with TemporaryDirectory() as temp, patch(
-            "enoch.app.core._record_system_event"
+            "enoch.app.extensions._record_system_event"
         ) as record_event:
             root = Path(temp)
             chat = _Chat()
@@ -1017,7 +1017,7 @@ class EnochExtensionTests(unittest.TestCase):
             ),
         )
         with TemporaryDirectory() as temp, patch(
-            "enoch.app.core._record_system_event"
+            "enoch.app.extensions._record_system_event"
         ) as record_event:
             chat = _Chat()
             app = EnochApplication(
@@ -1120,7 +1120,7 @@ class EnochExtensionTests(unittest.TestCase):
             ),
         )
         with TemporaryDirectory() as temp, patch(
-            "enoch.app.core._record_system_event"
+            "enoch.app.extensions._record_system_event"
         ) as record_event:
             chat = _Chat()
             app = EnochApplication(
@@ -1185,7 +1185,7 @@ class EnochExtensionTests(unittest.TestCase):
             ),
         )
         with TemporaryDirectory() as temp, patch(
-            "enoch.app.core._record_system_event"
+            "enoch.app.extensions._record_system_event"
         ) as record_event:
             root = Path(temp)
             chat = _Chat()
@@ -1559,7 +1559,7 @@ class EnochExtensionTests(unittest.TestCase):
             lifecycle=ExtensionLifecycleHooks(on_initialize=fail_hook),
         )
         with TemporaryDirectory() as temp, patch(
-            "enoch.app.core._record_system_event"
+            "enoch.app.extensions._record_system_event"
         ) as record_event:
             chat = _Chat()
             app = EnochApplication(
