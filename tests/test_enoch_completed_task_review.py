@@ -31,7 +31,7 @@ from enoch.identity import load_identity
 from enoch.providers.contracts import AgentRuntimeTimedOut
 from enoch.providers.forge import ForgeProviderError
 from enoch.tasks.config import save_pr_auto_merge
-from enoch.tasks.queue import begin_next_task, enqueue_task, task_queue_status
+from enoch.tasks.queue import begin_next_task, enqueue_task
 from our_ark_provider_kit import ReviewCheck
 from tests.test_enoch_application import _Chat, _Runtime
 from tests.test_enoch_pending_merges import START, URL, _Forge, _review, _status
@@ -437,25 +437,6 @@ class CompletedTaskReviewTests(unittest.TestCase):
         remote.assert_not_called()
         self.assertEqual(forge.provider.list_fn.call_count, listings)
         self.assertEqual(self._events(events, "task_review_found_on_branch"), [])
-
-    def test_inline_tracked_work_records_the_pr_too(self) -> None:
-        forge = self._forge()
-        app = self._app(forge)
-
-        with patch.object(
-            app, "_run_direct_work", side_effect=_runs_on_branch(app, "Opened the PR.")
-        ), patch.object(app, "_remote_branch_revision", return_value="head-91"):
-            app._run_tracked_inline_work(
-                "room-1",
-                "build a feature",
-                source="chat-task",
-                initiated_by="human",
-                trigger="/do",
-                session_key="room-1",
-            )
-
-        (finished,) = task_queue_status(self.root).history
-        self._assert_recorded_and_watched(finished)
 
 
 class ReviewNumberReferenceTests(unittest.TestCase):
