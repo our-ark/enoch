@@ -134,9 +134,16 @@ class CompletionGateTests(CompletionGateConformanceMixin, unittest.TestCase):
         engine.reconcile()
         self.assertEqual(engine.find(self.parent.id).status, "failed")
 
-    def test_no_direct_admission_bypasses_gate(self):
-        with self.assertRaisesRegex(RuntimeError, "completion gate"):
+    def test_no_direct_admission_mode_can_bypass_gate(self):
+        # The direct mode left with the retired /do command: nothing starts
+        # work outside the queue, which the gate holds.
+        before = self.engine.inspect()
+        with self.assertRaisesRegex(ValueError, "Unknown workflow enqueue mode"):
             self.engine.enqueue(1, "bypass", mode="direct")
+        after = self.engine.inspect()
+        self.assertIsNone(after.running)
+        self.assertEqual(after.pending_count, before.pending_count)
+        self.assertEqual(self.engine.find(self.parent.id).status, "awaiting_completion")
 
     def test_extension_facade_exposes_status_and_cancel(self):
         workflow = ExtensionWorkflow.from_engine("fixture", self.engine)

@@ -41,7 +41,7 @@ from enoch.app.conversation import (
     run_conversation,
 )
 from enoch.tasks.queue import TaskJob
-from enoch.commands import core_command, runtime_command_index
+from enoch.commands import core_command, retired_command_target, runtime_command_index
 from enoch.app.execution_context import (
     CURRENT_CONVERSATION_ACTION as _CURRENT_CONVERSATION_ACTION,
     CURRENT_EVENT_KEY as _CURRENT_EVENT_KEY,
@@ -198,7 +198,8 @@ class ConversationTurnsMixin:
         self.effect_fence.require_current()
         if _allowed_conversation_id(self.client) != event.conversation_id:
             return ActionResult(self._action_lock_message(), stop=True)
-        name = "task" if action.command == "do" and not self.profile.workflow.allow_direct_work else action.command
+        # A retired command (``do``) runs as its replacement (``task``), options and all.
+        name = retired_command_target(action.command) or action.command
         command = "/" + name
         text = command + (" " + action.argument if action.argument else "")
         action_event = replace(event, text=text)
@@ -224,9 +225,7 @@ class ConversationTurnsMixin:
         # Work reports progress through its own task status message, then the
         # model gets one no-action turn to answer the human. Restarts must happen
         # after the current reply rather than another inference turn.
-        queued = not read_only and (
-            action.command == "do" or (action.command == "task" and bool(action.argument))
-        )
+        queued = not read_only and name == "task" and bool(action.argument)
         if self._restart_after_reply:
             return ActionResult(reply, stop=True, read_only=read_only)
         if queued:

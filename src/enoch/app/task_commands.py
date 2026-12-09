@@ -295,7 +295,6 @@ class TaskCommandsMixin:
             job = self.workflow.enqueue(
                 chat_id,
                 request,
-                mode="front" if source == "chat-task" else "queued",
                 thread_id=_CURRENT_THREAD_ID.get(),
                 source=source,
                 initiated_by="human",

@@ -145,7 +145,9 @@ class WorkflowEngineTests(unittest.TestCase):
                 daemon_epoch=epoch,
                 workflow=workflow,
             )
-            running = workflow.enqueue(42, "finish after worker crash", mode="direct")
+            workflow.enqueue(42, "finish after worker crash")
+            running = workflow.start_next()
+            assert running is not None
             def record_then_exit() -> None:
                 claimed = workflow.claim(running.id, "dead-thread", os.getpid())
                 assert claimed is not None
@@ -183,7 +185,9 @@ class WorkflowEngineTests(unittest.TestCase):
                 daemon_epoch=epoch,
                 workflow=workflow,
             )
-            running = workflow.enqueue(42, "keep live worker", mode="direct")
+            workflow.enqueue(42, "keep live worker")
+            running = workflow.start_next()
+            assert running is not None
             release = threading.Event()
             claimed_event = threading.Event()
 

@@ -207,7 +207,6 @@ from enoch.runtime import DEFAULT_BRANCH
 from enoch.tasks.queue import (
     DAEMON_RESTART_PAUSE_TRIGGER,
     TaskJob,
-    TaskAlreadyExists,
     task_has_unfinished_review,
 )
 from enoch.app.auto_update import LandedReview
@@ -230,12 +229,13 @@ from enoch.commands import (
     action_lock_message as _format_action_lock_message,
     config_command,
     core_command,
-    core_command_names,
     doctor_command,
     help_message as _help_message,
     identity_summary,
     mission_command,
     pr_auto_merge_status,
+    reserved_command_names,
+    retired_command_target,
     skills_command,
     status_message,
 )
@@ -262,7 +262,6 @@ from enoch.app.models import (
     WorkOutcome,
 )
 from enoch.app.execution_context import (
-    CURRENT_CONVERSATION_ACTION as _CURRENT_CONVERSATION_ACTION,
     CURRENT_EVENT_KEY as _CURRENT_EVENT_KEY,
     CURRENT_OUTPUT_REJECTIONS as _CURRENT_OUTPUT_REJECTIONS,
     CURRENT_REGRESSION_SIGNALS as _CURRENT_REGRESSION_SIGNALS,
@@ -271,7 +270,6 @@ from enoch.app.execution_context import (
     CURRENT_TASK_WORKER_ID as _CURRENT_TASK_WORKER_ID,
     CURRENT_USAGE_CATEGORY as _CURRENT_USAGE_CATEGORY,
     CURRENT_WORK_STATUS as _CURRENT_WORK_STATUS,
-    event_idempotency_key as _event_idempotency_key,
 )
 from enoch.app.inbox import (
     InboxReceipt,
@@ -288,7 +286,6 @@ from enoch.app.presentation import (
     clip_activity_text as _clip_activity_text,
     final_task_status_update as _final_task_status_update,
     format_compact_task_final_message as _format_compact_task_final_message,
-    format_compact_task_queued as _format_compact_task_queued,
     format_compact_task_start as _format_compact_task_start,
     format_elapsed as _format_elapsed,
     format_task_details as _format_task_details,
@@ -297,11 +294,7 @@ from enoch.app.presentation import (
     short_request as _short_request,
 )
 from enoch.state import StateCorruptionError
-from enoch.app.merge_policy import (
-    RequestOptionError,
-    merge_policy_label,
-    split_request_options,
-)
+from enoch.app.merge_policy import merge_policy_label
 from enoch.app.pending_merges import PendingMergeController
 from enoch.app.reviews import (
     ReviewsMixin,
@@ -319,7 +312,6 @@ from enoch.app.evolve import EvolveMixin
 from enoch.app.task_commands import (
     TaskCommandsMixin,
     _codex_pause_warning,
-    _merge_option,
 )
 from enoch.app.scheduling import SchedulingMixin, _is_ci_fix_task
 from enoch.app.inheritance import InheritanceMixin
@@ -580,7 +572,6 @@ class EnochApplication(
         )
         self._task_worker: threading.Thread | None = None
         self._task_worker_lock = threading.Lock()
-        self._direct_workers: dict[int, threading.Thread] = {}
         self._cron_scheduler_thread: threading.Thread | None = None
         self._cron_scheduler_lock = threading.Lock()
         self._cron_scheduler_stop = threading.Event()
@@ -986,6 +977,7 @@ class EnochApplication(
             )
             return reply, logged_input
 
+        text = _route_retired_command(text)
         command, argument = _parse_chat_command(text)
         work_text = _with_replied_text_context(
             text,
@@ -1107,7 +1099,7 @@ class EnochApplication(
             {
                 spec.name
                 for spec in self.profile.commands
-                if spec.name in core_command_names()
+                if spec.name in reserved_command_names()
             }
         )
         if conflicts:
@@ -1118,7 +1110,7 @@ class EnochApplication(
 
     def _validate_extension_commands(self) -> None:
         seen_names: set[str] = set()
-        seen_commands = set(core_command_names())
+        seen_commands = set(reserved_command_names())
         seen_commands.update(spec.name for spec in self.profile.commands)
         for extension in self.extensions:
             if extension.name in seen_names:
@@ -1250,7 +1242,6 @@ class EnochApplication(
             "mission": lambda: self._mission(text),
             "skills": lambda: self._skills(text),
             "learn": lambda: self._learn(chat_id, text),
-            "do": lambda: self._do(chat_id, work_text),
             "task": lambda: self._task(chat_id, work_text),
             "queue": lambda: _format_tasks_report(
                 self.root,
@@ -1533,7 +1524,7 @@ class EnochApplication(
         )
 
     def _chat_session_base(self, chat_id: ConversationId) -> str:
-        """Stable ``<provider>:<chat_id>``; task and direct-work keys build on it."""
+        """Stable ``<provider>:<chat_id>``; task session keys build on it."""
 
         provider = _chat_provider_name(self.client)
         return f"{provider}:{chat_id}"
@@ -1838,81 +1829,6 @@ class EnochApplication(
                 on_result=lambda result: self._record_runtime_usage(result, CATEGORY_OTHER),
             )
 
-    def _do(self, chat_id: ConversationId, text: str) -> str:
-        command, argument = _parse_chat_command(text)
-        if command != "/do" or not argument:
-            return f"Use {self.command_prefix}do <request> to run work now."
-        try:
-            options = split_request_options(argument)
-        except RequestOptionError as error:
-            return f"{error} Nothing was started."
-        argument, merge_policy = options.request, options.merge
-        if options.after is not None:
-            return (
-                f"--after only works with {self.command_prefix}task: {self.command_prefix}do runs "
-                f"work now. Use {self.command_prefix}task --after={options.after} <request>. "
-                "Nothing was started."
-            )
-        if not argument:
-            return f"Use {self.command_prefix}do [--merge=auto|never] <request> to run work now."
-        if not self.profile.workflow.allow_direct_work:
-            return (
-                f"Profile {self.profile.display_name} does not permit immediate "
-                f"{self.command_prefix}do work. Use {self.command_prefix}task <request> to queue it."
-            )
-        if not self._action_allowed():
-            return self._action_lock_message()
-        queue_status = self.workflow.inspect()
-        if any(job.needs_attention for job in queue_status.paused):
-            return self._recovery_hold_message(queue_status.paused)
-        if queue_status.awaiting:
-            return "A task is awaiting completion; use /task to queue work while its declared children finish."
-        if self.restarts.pending:
-            return (
-                f"{self.display_name} is waiting to restart. "
-                f"Use {self.command_prefix}task <request> to queue work for after the restart."
-            )
-        if queue_status.paused_count:
-            return (
-                f"{self.display_name} has tasks paused for agent runtime access; they resume "
-                "automatically when access returns. To continue sooner, use "
-                f"{self.command_prefix}task resume <id|all> before starting {self.command_prefix}do."
-            )
-        running = queue_status.running
-        snapshot = self._resolve_task_context_snapshot(chat_id, argument)
-        if snapshot.codex_unavailable_reason:
-            return self._queue_paused_request(
-                chat_id,
-                argument,
-                source="chat-task",
-                trigger="/do",
-                reason=snapshot.codex_unavailable_reason,
-                merge_policy=merge_policy,
-            )
-        if snapshot.error:
-            return f"{self.display_name} could not prepare conversation context for that {self.command_prefix}do request yet: {snapshot.error}"
-        if snapshot.clarification:
-            return f"{self.display_name} needs one clarification before running that: {snapshot.clarification}"
-        held_by = self._land_hold_label()
-        if running is not None or held_by:
-            # Land before next also holds /do: it runs once the review lands.
-            return self._queue_direct_work_next(
-                chat_id,
-                argument,
-                running,
-                context=snapshot.context,
-                context_source=snapshot.source,
-                merge_policy=merge_policy,
-                held_by=held_by,
-            )
-        return self._run_direct_work_with_status(
-            chat_id,
-            argument,
-            context=snapshot.context,
-            context_source=snapshot.source,
-            merge_policy=merge_policy,
-        )
-
     def _resolve_task_context_snapshot(
         self,
         chat_id: ConversationId,
@@ -1947,162 +1863,6 @@ class EnochApplication(
             return TaskContextSnapshot(error=str(error))
         return _parse_task_context_snapshot(reply)
 
-    def _run_direct_work_with_status(
-        self,
-        chat_id: ConversationId,
-        request: str,
-        *,
-        context: str = "",
-        context_source: str = "",
-        session_key: str = "",
-        merge_policy: str = "",
-    ) -> str:
-        context = context.strip()
-        context_source = context_source.strip()
-        try:
-            direct_task = self.workflow.enqueue(
-                chat_id,
-                request,
-                mode="direct",
-                thread_id=_CURRENT_THREAD_ID.get(),
-                context=context,
-                context_source=context_source,
-                idempotency_key=_event_idempotency_key("direct"),
-                **_merge_option(merge_policy),
-                **self._profile_task_options(),
-            )
-        except TaskAlreadyExists as duplicate:
-            return (
-                f"Task #{duplicate.job.id} was already accepted for this chat update "
-                f"and is {duplicate.job.status}."
-            )
-        except RuntimeError:
-            running = self.workflow.inspect().running
-            if running is not None:
-                return f"{self.display_name} is already running task #{running.id}. Use {self.command_prefix}task <request> to queue this work."
-            return f"{self.display_name} could not create a task id for this {self.command_prefix}do job."
-        except (OSError, ValueError):
-            return f"{self.display_name} could not create a task id for this {self.command_prefix}do job."
-        context = direct_task.context
-        if not session_key:
-            session_key = f"{self._chat_session_base(chat_id)}:do:{direct_task.id}"
-        if self._compact_task_messages():
-            status_text = _format_compact_task_start(
-                direct_task.id, request, direct_task.merge_policy
-            )
-        else:
-            status_text = self._format_work_status(
-                WorkStatusMessage(
-                    chat_id=chat_id,
-                    message_id=0,
-                    request=request,
-                    started_at=time.monotonic(),
-                    task_id=direct_task.id,
-                    status="running",
-                    latest_update="Starting work.",
-                    context=context,
-                    merge=merge_policy_label(direct_task.merge_policy),
-                )
-            )
-        message_id = self._safe_send_message_id(
-            chat_id,
-            status_text,
-            notification_key=f"task:{direct_task.id}:status",
-            thread_id=direct_task.thread_id,
-        )
-        if message_id is not None:
-            self._work_status_messages[direct_task.id] = message_id
-            self.workflow.record_status_message(direct_task.id, message_id)
-        self._start_direct_work_worker(direct_task, session_key=session_key)
-        if message_id is not None:
-            # The agent's receipt names the task, so a next step can wait for it.
-            return f"Started #{direct_task.id}." if _CURRENT_CONVERSATION_ACTION.get() else ""
-        return f"Started task #{direct_task.id}. {self.display_name} is working on it now."
-
-    def _queue_direct_work_next(
-        self,
-        chat_id: int,
-        request: str,
-        running: TaskJob | None,
-        *,
-        context: str = "",
-        context_source: str = "",
-        merge_policy: str = "",
-        held_by: str = "",
-    ) -> str:
-        try:
-            job = self.workflow.enqueue(
-                chat_id,
-                request,
-                mode="front",
-                thread_id=_CURRENT_THREAD_ID.get(),
-                context=context,
-                context_source=context_source,
-                idempotency_key=_event_idempotency_key("direct-next"),
-                **_merge_option(merge_policy),
-                **self._profile_task_options(),
-            )
-        except (OSError, ValueError):
-            return f"{self.display_name} could not queue that {self.command_prefix}do request."
-        waiting = (
-            f"running task #{running.id}"
-            if running is not None
-            else f"{held_by} to land"
-        )
-        if self._compact_task_messages():
-            # The board shows the queue; the start line is sent when it runs.
-            queued = _format_compact_task_queued(job.id)
-            return queued if running is not None else f"{queued} Waiting for {held_by} to land."
-        message = self._format_work_status(
-            WorkStatusMessage(
-                chat_id=chat_id,
-                message_id=0,
-                request=job.text,
-                started_at=time.monotonic(),
-                task_id=job.id,
-                status="queued",
-                latest_update=f"Queued next after {waiting}.",
-                context=job.context,
-                merge=merge_policy_label(job.merge_policy),
-            )
-        )
-        message_id = self._safe_send_message_id(
-            chat_id,
-            message,
-            notification_key=f"task:{job.id}:status",
-            thread_id=job.thread_id,
-        )
-        if message_id is not None:
-            self._work_status_messages[job.id] = message_id
-            self.workflow.record_status_message(job.id, message_id)
-            return ""
-        return f"Queued task #{job.id} to run next after {waiting}."
-
-    def _start_direct_work_worker(self, job: TaskJob, *, session_key: str) -> None:
-        worker = threading.Thread(
-            target=self._run_direct_task_worker,
-            kwargs={"job": job, "session_key": session_key},
-            name=f"enoch-direct-task-{job.id}",
-            daemon=True,
-        )
-        self._direct_workers[job.id] = worker
-        worker.start()
-
-    def _run_direct_task_worker(self, job: TaskJob, *, session_key: str) -> None:
-        try:
-            self._run_direct_task_job(job, session_key=session_key)
-        finally:
-            self._direct_workers.pop(job.id, None)
-
-    def _run_direct_task_job(self, job: TaskJob, *, session_key: str = "") -> None:
-        self._run_action_job(
-            job,
-            command="/do",
-            session_key=session_key or f"{self._chat_session_base(job.chat_id)}:do:{job.id}",
-            start_update=f"Starting direct task #{job.id}.",
-            failure_prefix=f"{self.display_name} could not complete direct task #{job.id}",
-        )
-
     def stop_workers(self, timeout_seconds: float = 7.0) -> None:
         self._stopping = True
         deadline = time.monotonic() + max(0.0, timeout_seconds)
@@ -2114,7 +1874,7 @@ class EnochApplication(
         for cancellation in tuple(self._task_cancellations.values()):
             cancellation.set()
         current = threading.current_thread()
-        workers = [*self._direct_workers.values()]
+        workers: list[threading.Thread] = []
         if self._task_worker is not None:
             workers.append(self._task_worker)
         if self._lineage_worker is not None:
@@ -2823,8 +2583,6 @@ class EnochApplication(
                     )
                 finally:
                     _CURRENT_WORK_STATUS.reset(retry_token)
-            if command == "/do":
-                self._maybe_start_task_worker()
             return
         if completed_status == "completed":
             self.effect_fence.run(
@@ -2895,8 +2653,6 @@ class EnochApplication(
             f"{command} {job.text}",
             f"{reply}\n\n{turn_note}" if turn_note else reply,
         )
-        if command == "/do":
-            self._maybe_start_task_worker()
 
     def _announce_completed_gates(self) -> None:
         for job in self.workflow.inspect().history:
@@ -3136,6 +2892,19 @@ def _task_timeout_message(timeout_seconds: int) -> str:
     return f"Task exceeded the configured {format_task_timeout(timeout_seconds)} timeout."
 
 
+def _route_retired_command(text: str) -> str:
+    """Run a typed retired command (``/do``) as its replacement (``/task``).
+
+    Only the command word changes; the arguments, options included, are kept.
+    """
+
+    command, argument = _parse_chat_command(text)
+    target = retired_command_target(command) if command else None
+    if target is None:
+        return text
+    return f"/{target} {argument}" if argument else f"/{target}"
+
+
 def _with_replied_text_context(
     text: str,
     reply_text: str,
@@ -3143,7 +2912,7 @@ def _with_replied_text_context(
     provider_name: str,
 ) -> str:
     command, argument = _parse_chat_command(text)
-    if command not in {"/do", "/task", "/backlog", "/cron"} or not argument:
+    if command not in {"/task", "/backlog", "/cron"} or not argument:
         return text
     first_word = argument.split(maxsplit=1)[0].lower()
     if command == "/task" and first_word == "cancel":

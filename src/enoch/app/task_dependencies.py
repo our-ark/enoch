@@ -42,6 +42,7 @@ from enoch.app.conversation import ConversationAction
 from enoch.app.epoch import StaleDaemonEpoch
 from enoch.app.merge_policy import RequestOptionError, split_request_options
 from enoch.app.pending_merges import BOARD_CI, parse_review_url
+from enoch.commands import retired_command_target
 from enoch.providers.contracts import ReviewIdentity
 from enoch.tasks.dependencies import (
     REVIEW_CLOSED,
@@ -383,10 +384,11 @@ def chains_queued_work(action: ConversationAction) -> bool:
     """Whether ``action`` queues the next step of a series (``task --after=<id>``).
 
     After accepted work the agent's reply turn takes no other action; this one
-    may run there, so an approved ordered series is queued in one go.
+    may run there, so an approved ordered series is queued in one go. A retired
+    ``do`` action runs as ``task``, so ``do --after=<id>`` chains too.
     """
 
-    if action.command != "task":
+    if (retired_command_target(action.command) or action.command) != "task":
         return False
     try:
         return split_request_options(action.argument).after is not None

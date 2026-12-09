@@ -30,7 +30,7 @@ class EnochPromptAppendTests(unittest.TestCase):
         self.assertIn("make the CLI clearer", prompt)
         self.assertIn("You are in read-only mode.", prompt)
         self.assertIn("Do not request an automatic edit", prompt)
-        self.assertIn("/do", prompt)
+        self.assertNotRegex(prompt, r"/do\b")
         self.assertIn("/task", prompt)
         self.assertIn("/backlog", prompt)
         self.assertNotIn(EDIT_REQUEST_START, prompt)
@@ -45,12 +45,21 @@ class EnochPromptAppendTests(unittest.TestCase):
             command_prefix="!",
         )
 
-        self.assertIn("!do", prompt)
+        self.assertNotIn("!do", prompt)
         self.assertIn("!task", prompt)
         self.assertIn("!backlog", prompt)
         self.assertIn("!help <command>", prompt)
         self.assertIn("use a direct command", prompt)
         self.assertNotIn("use /do", prompt)
+
+    def test_conversation_instructions_use_task_for_implementation_work(self) -> None:
+        instructions = conversation_session_instructions()
+
+        self.assertIn("For implementation, research, or other substantial work, use task", instructions)
+        self.assertIn('{"command":"task","argument":"Implement the feature', instructions)
+        self.assertNotIn('"command":"do"', instructions)
+        self.assertNotRegex(instructions, r"/do\b")
+        self.assertNotRegex(instructions, r"\bdo or task\b|\btask \(or do\)")
 
     def test_conversation_instructions_ask_for_short_self_contained_answers(self) -> None:
         instructions = conversation_session_instructions()

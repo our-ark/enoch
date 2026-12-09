@@ -181,13 +181,14 @@ class EnochTelegramTests(unittest.TestCase):
         self._updates_memory_patch.start()
         self.addCleanup(self._updates_memory_patch.stop)
 
-    def _capture_direct_work_worker(self, bot: EnochApplication):
-        started = []
+    def _queue_and_start(self, bot: EnochApplication, text: str, **update):
+        """Send ``text`` (a /task, or a typed /do that runs as /task) and start it."""
 
-        def start(job, *, session_key):
-            started.append((job, session_key))
-
-        return started, patch.object(bot, "_start_direct_work_worker", side_effect=start)
+        with patch.object(bot, "_maybe_start_task_worker"):
+            _handle_update(bot, _message_update(chat_id=42, text=text, **update))
+        job = bot.workflow.start_next()
+        assert job is not None
+        return job
 
     @patch.dict("os.environ", {"ENOCH_TELEGRAM_BOT_TOKEN": "token", "ENOCH_TELEGRAM_ALLOWED_CHAT_ID": "42"})
     def test_loads_config_from_environment(self) -> None:
@@ -398,7 +399,7 @@ class EnochTelegramTests(unittest.TestCase):
         respond.assert_called_once()
         self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
         self.assertIn("Enoch wrapper instructions:", respond.call_args.args[1])
-        self.assertIn("/do", respond.call_args.args[1])
+        self.assertNotRegex(respond.call_args.args[1], r"/do\b")
         self.assertIn("/task", respond.call_args.args[1])
         self.assertEqual(client.acks, [(42, 1001, READ_ACK_EMOJI)])
         self.assertEqual(client.sent, [(42, "Hello from Enoch")])
@@ -752,7 +753,8 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Example: /help worktree", reply)
         self.assertIn("/start - show getting-started guidance", reply)
         self.assertLess(reply.index("Common:"), reply.index("Work:"))
-        self.assertLess(reply.index("Work:"), reply.index("/do <request>"))
+        self.assertLess(reply.index("Work:"), reply.index("/task <request>"))
+        self.assertNotRegex(reply, r"/do\b")
         self.assertLess(reply.index("Work:"), reply.index("Inherit:"))
         self.assertLess(reply.index("Inherit:"), reply.index("/ancestors"))
         self.assertLess(reply.index("Inherit:"), reply.index("Learn:"))
@@ -791,7 +793,6 @@ class EnochTelegramTests(unittest.TestCase):
             "/learn <skill> from <agent> - assess a published skill and propose an evolution candidate",
             client.sent[0][1],
         )
-        self.assertIn("/do <request> - run work now instead of queueing it", client.sent[0][1])
         self.assertIn("/task <request> - queue background work for Enoch", client.sent[0][1])
         self.assertNotIn("/task cancel <id> - cancel a queued background task", client.sent[0][1])
         self.assertIn("/queue - show running, queued, and recent task history", client.sent[0][1])
@@ -1917,9 +1918,9 @@ class EnochTelegramTests(unittest.TestCase):
             client = FakeTelegramClient(allowed_chat_id=42)
             bot = EnochApplication(load_identity(), root, client)
 
-            _started, start_worker = self._capture_direct_work_worker(bot)
-            with start_worker:
-                _handle_update(bot, _message_update(chat_id=42, text="/do long edit"))
+            with patch.object(bot, "_maybe_start_task_worker"):
+                _handle_update(bot, _message_update(chat_id=42, text="/task long edit"))
+            begin_next_task(root)
             status = task_queue_status(root)
             assert status.running is not None
             event = threading.Event()
@@ -2143,7 +2144,9 @@ class EnochTelegramTests(unittest.TestCase):
                 client = FakeTelegramClient(allowed_chat_id=42)
                 client.command_prefix = prefix
                 bot = EnochApplication(load_identity(), Path(temp), client)
-                self.assertIn(f"Use {prefix}do <request>", bot._do(42, "/do"))
+                # A bare typed /do runs as /task, so it gets the /task hint.
+                _handle_update(bot, _message_update(chat_id=42, text="/do"))
+                self.assertIn(f"Use {prefix}task <request>", client.sent[-1][1])
                 for argument in ("", "cancel", "retry", "resume"):
                     self.assertIn(f"Use {prefix}task", bot._task(42, f"/task {argument}"))
                 self.assertIn(f"Use {prefix}task resume", bot._resume_tasks("invalid"))
@@ -2156,12 +2159,6 @@ class EnochTelegramTests(unittest.TestCase):
                 self.assertIn(f"use {prefix}task resume {paused.id}", paused.result)
                 with patch.object(bot, "_safe_send_message_id", return_value=None):
                     self.assertIn(f"use {prefix}task resume {paused.id}", bot._publish_paused_task(paused, reason))
-                with patch.object(bot, "_run_direct_work") as run_work:
-                    self.assertIn(
-                        f"{prefix}task resume <id|all> before starting {prefix}do.",
-                        bot._do(42, "/do more work"),
-                    )
-                    run_work.assert_not_called()
 
     def test_worker_pause_notifications_follow_chat_prefix(self) -> None:
         for prefix in ("/", ".", "!"):
@@ -4925,12 +4922,12 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
         self.assertIn("Enoch wrapper instructions:", respond.call_args.args[1])
         self.assertIn("Action-capable conversation:", respond.call_args.args[1])
-        self.assertIn("/do", respond.call_args.args[1])
+        self.assertNotRegex(respond.call_args.args[1], r"/do\b")
         self.assertIn("/task", respond.call_args.args[1])
         self.sync_session_activity.assert_not_called()
         self.assertIn("Let's think through reminders first.", client.sent[0][1])
 
-    @patch("enoch.app.core.respond", return_value="Use !do disable auto evolve.")
+    @patch("enoch.app.core.respond", return_value="Use !task disable auto evolve.")
     def test_conversation_wrapper_uses_chat_provider_command_prefix(
         self,
         respond: MagicMock,
@@ -4944,10 +4941,10 @@ class EnochTelegramTests(unittest.TestCase):
             _handle_update(bot, _message_update(chat_id=42, text="disable auto evolve"))
 
         prompt = respond.call_args.args[1]
-        self.assertIn("!do", prompt)
+        self.assertNotRegex(prompt, r"[!/]do\b")
         self.assertIn("!task", prompt)
         self.assertIn("!backlog", prompt)
-        self.assertNotIn("use /do", prompt)
+        self.assertNotIn("use /task", prompt)
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
@@ -4970,7 +4967,7 @@ class EnochTelegramTests(unittest.TestCase):
             _handle_update(bot, _message_update(chat_id=42, text="make the README clearer"))
 
             self.assertEqual(respond.call_args.kwargs["session_key"], "telegram:42:1")
-            self.assertIn("/do", respond.call_args.args[1])
+            self.assertNotRegex(respond.call_args.args[1], r"/do\b")
             self.assertIn("/task", respond.call_args.args[1])
             self.assertEqual(client.edited, [])
             self.assertIn("I can make that change.", client.sent[0][1])
@@ -5007,62 +5004,6 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertFalse(review.reviews)
         self.assertIn("I can talk that through first.", client.sent[0][1])
 
-    @patch("enoch.app.core.act_in_session")
-    @patch("enoch.app.core.respond")
-    @patch("enoch.app.core.ensure_long_term_memory")
-    @patch("enoch.app.core.log_conversation_turn")
-    def test_do_publish_existing_branch_runs_as_job_action(
-        self,
-        _log_conversation_turn: MagicMock,
-        _update_memory: MagicMock,
-        respond: MagicMock,
-        act_in_session: MagicMock,
-    ) -> None:
-        repository = BranchlessRepositoryFixture()
-        revision = RepositoryRevision("revision-existing")
-        repository.revisions[revision.id] = revision
-        repository.revisions["enoch/existing"] = revision
-        repository.parents[revision.id] = repository.authoritative.id
-        repository.current = revision
-        review = IndependentReviewFixture()
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            metadata = root / ".agent" / "instance.yaml"
-            metadata.parent.mkdir()
-            metadata.write_text(
-                'worktree:\n  branch: "agent/enoch-gary"\n',
-                encoding="utf-8",
-            )
-            client = FakeTelegramClient(allowed_chat_id=42)
-            bot = EnochApplication(
-                load_identity(),
-                root,
-                client,
-                repository=repository,
-                review=review,
-            )
-
-            started, start_worker = self._capture_direct_work_worker(bot)
-            with start_worker:
-                _handle_update(bot,
-                    _message_update(
-                        chat_id=42,
-                        text="/do publish existing local branch `enoch/existing` as a PR against `main`",
-                    )
-                )
-            self.assertEqual(len(started), 1)
-            bot._run_direct_task_job(started[0][0], session_key=started[0][1])
-
-        respond.assert_not_called()
-        act_in_session.assert_not_called()
-        self.assertEqual(len(review.reviews), 1)
-        published = next(iter(review.reviews.values()))
-        self.assertEqual(published.versions[-1].revision.id, revision.id)
-        self.assertEqual(len(client.sent), 2)
-        self.assertIn("Task #1", client.sent[0][1])
-        self.assertIn("Status: completed", client.edited[-1][2])
-        self.assertIn(published.identity.url, client.edited[-1][2])
-
     @patch("enoch.app.core.run_immune_system")
     @patch("enoch.app.core.delete_branch")
     @patch("enoch.app.core.switch_branch")
@@ -5073,7 +5014,7 @@ class EnochTelegramTests(unittest.TestCase):
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
     @patch("enoch.app.core.time.time", return_value=789)
-    def test_do_runs_direct_work_as_job(
+    def test_typed_do_runs_as_a_queued_task_job(
         self,
         _time: MagicMock,
         _log_conversation_turn: MagicMock,
@@ -5107,17 +5048,13 @@ class EnochTelegramTests(unittest.TestCase):
                 review=review,
             )
 
-            started, start_worker = self._capture_direct_work_worker(bot)
-            with start_worker:
-                _handle_update(bot, _message_update(chat_id=42, text="/do Update README directly."))
-            self.assertEqual(len(started), 1)
-            bot._run_direct_task_job(started[0][0], session_key=started[0][1])
+            bot._run_task_job(self._queue_and_start(bot, "/do Update README directly."))
             status = task_queue_status(root)
             events = load_task_events(root, task_id=1)
 
         respond.assert_not_called()
         act_in_session.assert_called_once()
-        self.assertEqual(act_in_session.call_args.kwargs["session_key"], "telegram:42:do:1")
+        self.assertEqual(act_in_session.call_args.kwargs["session_key"], "telegram:42:task:1")
         self.assertIn("Work request:", act_in_session.call_args.args[1])
         self.assertIn("Conversation context snapshot:", act_in_session.call_args.args[1])
         self.assertIn("Use the earlier README scope decision.", act_in_session.call_args.args[1])
@@ -5129,10 +5066,11 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("Use the earlier README scope decision.", client.sent[0][1])
         self.assertIn("Status: completed", client.edited[-1][2])
         self.assertEqual(status.history[-1].status, "completed")
-        self.assertEqual(status.history[-1].source, "chat-task")
+        self.assertEqual((status.history[-1].source, status.history[-1].trigger), ("task", "/task"))
+        self.assertEqual(status.history[-1].text, "Update README directly.")
         self.assertEqual(status.history[-1].initiated_by, "human")
-        self.assertEqual([event.event for event in events], ["created", "started", "completed"])
-        self.assertEqual([event.event_actor for event in events], ["human", "system", "agent"])
+        self.assertEqual([event.event for event in events], ["created", "queued", "started", "completed"])
+        self.assertEqual([event.trigger for event in events][:2], ["/task", "/task"])
         self.assertEqual(status.history[-1].context, "Use the earlier README scope decision.")
         self.assertIn("https://reviews.invalid/review-1", status.history[-1].result)
 
@@ -5249,7 +5187,7 @@ class EnochTelegramTests(unittest.TestCase):
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_do_starts_worker_and_keeps_telegram_responsive(
+    def test_task_marks_work_failure_status_failed(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5259,67 +5197,13 @@ class EnochTelegramTests(unittest.TestCase):
             client = FakeTelegramClient(allowed_chat_id=42)
             bot = EnochApplication(load_identity(), root, client)
 
-            started, start_worker = self._capture_direct_work_worker(bot)
-            with patch.object(bot, "_run_direct_work") as run_direct_work:
-                with start_worker:
-                    _handle_update(bot, _message_update(chat_id=42, text="/do long edit"))
-                    run_direct_work.assert_not_called()
-                    self.assertEqual(len(started), 1)
-                    status = task_queue_status(root)
-                    self.assertIsNotNone(status.running)
-
-                    _handle_update(bot, _message_update(update_id=2, chat_id=42, text="/status"))
-
-        self.assertIn("Task #1", client.sent[0][1])
-        self.assertIn("Tasks:", client.sent[-1][1])
-        self.assertIn("- running: #1 long edit", client.sent[-1][1])
-
-    @patch("enoch.app.core.ensure_long_term_memory")
-    @patch("enoch.app.core.log_conversation_turn")
-    def test_do_asks_for_clarification_before_running(
-        self,
-        _log_conversation_turn: MagicMock,
-        _update_memory: MagicMock,
-    ) -> None:
-        self.resolve_task_context_snapshot.return_value = TaskContextSnapshot(
-            clarification="Which change should Enoch make?"
-        )
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            client = FakeTelegramClient(allowed_chat_id=42)
-            bot = EnochApplication(load_identity(), root, client)
-
-            with patch.object(bot, "_run_direct_work") as run_direct_work:
-                _handle_update(bot, _message_update(chat_id=42, text="/do do it"))
-            status = task_queue_status(root)
-
-        run_direct_work.assert_not_called()
-        self.assertIsNone(status.running)
-        self.assertEqual(status.history, ())
-        self.assertIn("Which change should Enoch make?", client.sent[0][1])
-
-    @patch("enoch.app.core.ensure_long_term_memory")
-    @patch("enoch.app.core.log_conversation_turn")
-    def test_do_marks_work_failure_status_failed(
-        self,
-        _log_conversation_turn: MagicMock,
-        _update_memory: MagicMock,
-    ) -> None:
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            client = FakeTelegramClient(allowed_chat_id=42)
-            bot = EnochApplication(load_identity(), root, client)
-
-            started, start_worker = self._capture_direct_work_worker(bot)
+            job = self._queue_and_start(bot, "/task Update README directly.")
             with patch.object(
                 bot,
                 "_run_direct_work",
                 return_value="Enoch could not complete the requested work yet: usage limit",
             ):
-                with start_worker:
-                    _handle_update(bot, _message_update(chat_id=42, text="/do Update README directly."))
-                self.assertEqual(len(started), 1)
-                bot._run_direct_task_job(started[0][0], session_key=started[0][1])
+                bot._run_task_job(job)
             status = task_queue_status(root)
 
         self.assertEqual(len(client.sent), 2)
@@ -5332,7 +5216,7 @@ class EnochTelegramTests(unittest.TestCase):
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_do_command_includes_replied_message_context(
+    def test_typed_do_includes_replied_message_context(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5342,28 +5226,21 @@ class EnochTelegramTests(unittest.TestCase):
             client = FakeTelegramClient(allowed_chat_id=42)
             bot = EnochApplication(load_identity(), root, client)
 
-            started, start_worker = self._capture_direct_work_worker(bot)
+            job = self._queue_and_start(
+                bot, "/do handle this", reply_text="Original bug report details."
+            )
             with patch.object(bot, "_run_direct_work", return_value="Done.") as run_direct_work:
-                with start_worker:
-                    _handle_update(bot,
-                        _message_update(
-                            chat_id=42,
-                            text="/do handle this",
-                            reply_text="Original bug report details.",
-                        )
-                    )
-                self.assertEqual(len(started), 1)
-                bot._run_direct_task_job(started[0][0], session_key=started[0][1])
+                bot._run_task_job(job)
 
         request = run_direct_work.call_args.args[1]
-        self.assertEqual(run_direct_work.call_args.kwargs["session_key"], "telegram:42:do:1")
+        self.assertEqual(run_direct_work.call_args.kwargs["session_key"], "telegram:42:task:1")
         self.assertIn("handle this", request)
         self.assertIn("Context from replied Telegram message:", request)
         self.assertIn("Original bug report details.", request)
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_do_uses_new_action_session_for_each_direct_task(
+    def test_task_uses_new_action_session_for_each_task(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5373,25 +5250,18 @@ class EnochTelegramTests(unittest.TestCase):
             client = FakeTelegramClient(allowed_chat_id=42)
             bot = EnochApplication(load_identity(), root, client)
 
-            started, start_worker = self._capture_direct_work_worker(bot)
             with patch.object(bot, "_run_direct_work", return_value="Done.") as run_direct_work:
-                with start_worker:
-                    _handle_update(bot, _message_update(chat_id=42, text="/do first"))
-                    self.assertEqual(len(started), 1)
-                    bot._run_direct_task_job(started[0][0], session_key=started[0][1])
-
-                    _handle_update(bot, _message_update(update_id=2, chat_id=42, text="/do second"))
-                    self.assertEqual(len(started), 2)
-                    bot._run_direct_task_job(started[1][0], session_key=started[1][1])
+                bot._run_task_job(self._queue_and_start(bot, "/task first"))
+                bot._run_task_job(self._queue_and_start(bot, "/task second", update_id=2))
 
         self.assertEqual(
             [call.kwargs["session_key"] for call in run_direct_work.call_args_list],
-            ["telegram:42:do:1", "telegram:42:do:2"],
+            ["telegram:42:task:1", "telegram:42:task:2"],
         )
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_do_queues_next_when_task_is_running(
+    def test_typed_do_queues_behind_existing_work_like_task(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5414,35 +5284,13 @@ class EnochTelegramTests(unittest.TestCase):
             status = task_queue_status(root)
 
         run_direct_work.assert_not_called()
-        self.assertEqual([pending.id for pending in status.pending], [3, already_queued.id])
-        self.assertEqual(status.pending[0].context, "Use the latest README decision.")
-        self.assertEqual(status.pending[0].context_source, "chat-snapshot")
+        self.assertEqual([pending.id for pending in status.pending], [already_queued.id, 3])
+        self.assertEqual(status.pending[1].trigger, "/task")
+        self.assertEqual(status.pending[1].context, "Use the latest README decision.")
+        self.assertEqual(status.pending[1].context_source, "chat-snapshot")
         self.assertIn("Task #3", client.sent[-1][1])
         self.assertIn("Status: queued", client.sent[-1][1])
-        self.assertIn("Queued next after running task #1.", client.sent[-1][1])
-
-    @patch("enoch.app.core.ensure_long_term_memory")
-    @patch("enoch.app.core.log_conversation_turn")
-    def test_finished_do_checks_for_queued_work(
-        self,
-        _log_conversation_turn: MagicMock,
-        _update_memory: MagicMock,
-    ) -> None:
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            client = FakeTelegramClient(allowed_chat_id=42)
-            bot = EnochApplication(load_identity(), root, client)
-
-            started, start_worker = self._capture_direct_work_worker(bot)
-            with patch.object(bot, "_run_direct_work", return_value="Done."):
-                with start_worker:
-                    _handle_update(bot, _message_update(chat_id=42, text="/do first"))
-                self.assertEqual(len(started), 1)
-                enqueue_task(42, "queued next", root)
-                with patch.object(bot, "_maybe_start_task_worker") as maybe_start:
-                    bot._run_direct_task_job(started[0][0], session_key=started[0][1])
-
-        maybe_start.assert_called_once()
+        self.assertIn("Queued at position 2.", client.sent[-1][1])
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
@@ -5455,18 +5303,14 @@ class EnochTelegramTests(unittest.TestCase):
             root = Path(temp)
             client = FakeTelegramClient(allowed_chat_id=42)
             bot = EnochApplication(load_identity(), root, client)
-            started, start_worker = self._capture_direct_work_worker(bot)
-
-            with start_worker:
-                _handle_update(bot, _message_update(chat_id=42, text="/do isolated work"))
-            job = started[0][0]
+            job = self._queue_and_start(bot, "/task isolated work")
 
             def authoritative_failure(*_args, **_kwargs) -> str:
                 fail_task(job.id, root, result="Recovery marked the task failed.")
                 return "Original worker completed later."
 
             with patch.object(bot, "_run_direct_work", side_effect=authoritative_failure):
-                bot._run_direct_task_job(job, session_key=started[0][1])
+                bot._run_task_job(job)
 
             history = task_queue_status(root).history
 
@@ -5484,19 +5328,15 @@ class EnochTelegramTests(unittest.TestCase):
                 FakeTelegramClient(allowed_chat_id=42),
             )
             cancellation = threading.Event()
-            direct_worker = MagicMock()
-            direct_worker.is_alive.return_value = True
             queued_worker = MagicMock()
             queued_worker.is_alive.return_value = True
             bot._task_cancellations[1] = cancellation
-            bot._direct_workers[1] = direct_worker
             bot._task_worker = queued_worker
 
             bot.stop_workers(timeout_seconds=1)
 
         self.assertTrue(bot._stopping)
         self.assertTrue(cancellation.is_set())
-        direct_worker.join.assert_called_once()
         queued_worker.join.assert_called_once()
 
     @patch("enoch.app.core.delete_branch")
@@ -5572,7 +5412,7 @@ class EnochTelegramTests(unittest.TestCase):
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_do_closes_duplicate_reviews(
+    def test_task_closes_duplicate_reviews(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5597,11 +5437,7 @@ class EnochTelegramTests(unittest.TestCase):
             client = FakeTelegramClient(allowed_chat_id=42)
             bot = EnochApplication(load_identity(), root, client, review=review)
 
-            started, start_worker = self._capture_direct_work_worker(bot)
-            with start_worker:
-                _handle_update(bot, _message_update(chat_id=42, text="/do 保留 PR #1，关闭重复的 PR #2 和 #3"))
-            self.assertEqual(len(started), 1)
-            bot._run_direct_task_job(started[0][0], session_key=started[0][1])
+            bot._run_task_job(self._queue_and_start(bot, "/task 保留 PR #1，关闭重复的 PR #2 和 #3"))
 
         self.assertEqual(review.reviews["2"].state, "closed")
         self.assertEqual(review.reviews["3"].state, "closed")

@@ -1,14 +1,14 @@
-"""Request options of ``do`` and ``task``: per-task merge overrides and ``--after``.
+"""Request options of ``task``: per-task merge overrides and ``--after``.
 
 The human sets the global merge policy with ``/pr auto-merge on|off`` (default
 off). One request can override it with a documented argument prefix that the
-``do`` and ``task`` handlers parse and strip before the request is queued:
+``task`` handler parses and strips before the request is queued (a typed
+``/do`` and the agent's ``do`` action run as ``task``, so the same applies):
 
 ``--merge=auto``   merge this task's review when it is ready, even when off
 ``--merge=never``  never auto-merge this task's review, even when on
 
-A ``task`` request may also wait for one earlier task (``/do`` refuses it,
-since it runs work now):
+A ``task`` request may also wait for one earlier task:
 
 ``--after=<id>``   start only after task <id> completed and its PR landed;
                    pause for the human if it did not (enoch.tasks.dependencies)
@@ -22,7 +22,7 @@ options is the request, unchanged.
 The merge override is recorded on the task (``TaskJob.merge_policy``) and the
 dependency as ``TaskJob.depends_on``. The merge override comes only from the
 human's own words: the conversation agent adds the prefix only when the human
-explicitly says so, and a typed ``/do`` or ``/task`` carries it verbatim.
+explicitly says so, and a typed ``/task`` carries it verbatim.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ class RequestOptions:
 
 
 def split_request_options(argument: str) -> RequestOptions:
-    """Strip and validate leading ``--key=value`` options from a do/task request."""
+    """Strip and validate leading ``--key=value`` options from a task request."""
 
     rest = argument.strip()
     values: dict[str, str] = {}

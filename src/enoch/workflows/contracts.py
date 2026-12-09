@@ -25,7 +25,7 @@ WORKFLOW_FEATURE_EXECUTION_LANES = "execution_lanes"
 WORKFLOW_FEATURE_EXTENSION_RECOVERY = "extension_recovery"
 WORKFLOW_FEATURE_COMPLETION_GATES = "completion_gates"
 WORKFLOW_FEATURE_TASK_DEPENDENCIES = "task_dependencies"
-EnqueueMode = Literal["queued", "front", "direct"]
+EnqueueMode = Literal["queued", "front"]
 FinalTaskStatus = Literal["completed", "failed", "cancelled"]
 
 

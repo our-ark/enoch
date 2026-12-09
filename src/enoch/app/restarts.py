@@ -5,8 +5,8 @@ that can lose a task halfway through. This module keeps that from happening:
 
 1. ``RestartCoordinator`` is the single path for restarts requested by the
    daemon itself (``/update``, ``/restart`` and automatic updates). While a task
-   is running, or a direct worker is alive, the restart is deferred; new work
-   is held and the restart starts as soon as the queue is idle.
+   is running, the restart is deferred; new work is held and the restart
+   starts as soon as the queue is idle.
 2. When a restart still interrupts a task (a crash, a manual kill, or
    ``/restart force``), the task is paused rather than cancelled or failed and
    resumes automatically once the daemon is back. The resumed run is told it
@@ -215,7 +215,7 @@ def _load_request(path: Path) -> RestartRequest | None:
 class RestartCoordinator:
     """Single path for daemon restarts: never while a task is running.
 
-    ``busy_tasks`` returns the ids of running tasks and live direct workers,
+    ``busy_tasks`` returns the ids of running tasks,
     ``schedule`` asks the service manager to restart the daemon and
     ``record_event`` writes a system event.
     """

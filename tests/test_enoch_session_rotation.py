@@ -264,10 +264,9 @@ class RequestBoundaryTests(_RotationCase):
         job = SimpleNamespace(id=7, chat_id="room-1")
         with patch.object(app, "_run_action_job") as run_action_job:
             app._run_task_job(job)
-            app._run_direct_task_job(job)
         self.assertEqual(
             [call.kwargs["session_key"] for call in run_action_job.call_args_list],
-            [f"{BASE}:task:7", f"{BASE}:do:7"],
+            [f"{BASE}:task:7"],
         )
 
 

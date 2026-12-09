@@ -6,7 +6,8 @@ single-owner task lifecycle. The current contract is
 
 The engine owns:
 
-- enqueueing queued, front-of-queue, and immediate tracked work;
+- enqueueing queued and front-of-queue tracked work (the `queued` and `front`
+  modes; the `direct` mode left with the retired `/do` command);
 - starting and claiming one running task;
 - durable worker heartbeats;
 - cancellation, pause, retry, and terminal finalization;
@@ -178,8 +179,7 @@ recovery remain responsibilities of the workflow engine.
 ## Task dependencies
 
 A queued task can wait for one earlier task: `/task --after=<id> <request>`
-(it combines with `--merge=auto|never`; `/do` refuses it because it runs work
-now). The dependency is stored on the task as `depends_on` and shown by
+(it combines with `--merge=auto|never`). The dependency is stored on the task as `depends_on` and shown by
 `/task show`, `/queue` and the task board. The conversation agent queues an
 approved ordered series in one message: the first step as usual, then each
 next step with `--after=<id from the previous receipt>`. The request text of a

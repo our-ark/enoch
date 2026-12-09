@@ -16,7 +16,6 @@ from enoch.tasks.queue import (
     TaskReconciliationRequest,
     TaskRetryError,
     TaskTerminalEvidence,
-    begin_direct_task,
     begin_next_task,
     cancel_task,
     cancel_running_task,
@@ -56,9 +55,19 @@ from enoch.providers import (
 from enoch.tasks.events import (
     load_recent_task_outcomes,
     load_task_events,
+    record_task_event,
     task_event_path,
 )
 from enoch.tasks import queue as task_queue
+
+
+def _start_task(chat_id, text, root):
+    """Queue one task and start it: the queue's single running task."""
+
+    enqueue_task(chat_id, text, root)
+    running = begin_next_task(root)
+    assert running is not None
+    return running
 
 
 class EnochTaskQueueTests(unittest.TestCase):
@@ -467,20 +476,6 @@ class EnochTaskQueueTests(unittest.TestCase):
         self.assertEqual(next_retry.id, 3)
         self.assertEqual(next_retry.parent_task_id, original.id)
 
-    def test_begin_direct_task_creates_running_job_without_pending(self) -> None:
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-
-            running = begin_direct_task(42, "ship it now", root)
-            status = task_queue_status(root)
-
-        self.assertEqual(running.id, 1)
-        self.assertEqual(running.status, "running")
-        self.assertEqual(running.attempt, 1)
-        self.assertEqual(running.max_attempts, 3)
-        self.assertEqual(status.running, running)
-        self.assertEqual(status.pending, ())
-
     def test_transient_failure_requeues_same_task_with_attempt_metadata(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -580,14 +575,6 @@ class EnochTaskQueueTests(unittest.TestCase):
         self.assertEqual(job.signal_actor, "human")
         self.assertEqual(job.candidate_actor, "agent")
         self.assertEqual(job.approval_actor, "human")
-
-    def test_begin_direct_task_refuses_existing_running_job(self) -> None:
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            begin_direct_task(42, "first", root)
-
-            with self.assertRaisesRegex(RuntimeError, "already running"):
-                begin_direct_task(42, "second", root)
 
     def test_cancel_pending_task_moves_it_to_history(self) -> None:
         with TemporaryDirectory() as temp:
@@ -766,24 +753,6 @@ class EnochTaskQueueTests(unittest.TestCase):
         self.assertEqual(status.history[-1].context, queued.context)
         self.assertEqual(status.history[-1].context_source, "chat-snapshot")
 
-    def test_direct_task_preserves_context_snapshot(self) -> None:
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-
-            running = begin_direct_task(
-                42,
-                "do it now",
-                root,
-                context="Use the approved high reasoning config.",
-                context_source="chat-snapshot",
-            )
-            complete_task(running.id, root, result="Done.")
-            status = task_queue_status(root)
-
-        self.assertEqual(running.context, "Use the approved high reasoning config.")
-        self.assertEqual(status.history[-1].context, running.context)
-        self.assertEqual(status.history[-1].context_source, "chat-snapshot")
-
     def test_complete_running_task_records_published_pr_urls_in_history(self) -> None:
         own = "https://github.com/our-ark/enoch/pull/3"
         other = "https://github.com/our-ark/enoch/pull/2"
@@ -838,7 +807,7 @@ class EnochTaskQueueTests(unittest.TestCase):
         other = "https://github.com/our-ark/enoch/pull/2"
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "ship it", root)
+            running = _start_task(42, "ship it", root)
             claim_running_task(running.id, "worker-one", os.getpid(), root)
             recorded = record_task_terminal_evidence(
                 running.id,
@@ -860,7 +829,7 @@ class EnochTaskQueueTests(unittest.TestCase):
     def test_enqueue_during_completion_preserves_both_updates(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "running job", root)
+            running = _start_task(42, "running job", root)
             original_write = task_queue._write_queue
             completion_write_started = threading.Event()
             enqueue_started = threading.Event()
@@ -918,7 +887,7 @@ class EnochTaskQueueTests(unittest.TestCase):
     def test_cancel_running_task_moves_it_to_history(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "stop me", root)
+            running = _start_task(42, "stop me", root)
 
             cancelled = cancel_running_task(root, result="Stopped by /stop.")
             status = task_queue_status(root)
@@ -931,6 +900,63 @@ class EnochTaskQueueTests(unittest.TestCase):
         self.assertEqual(status.history[-1].result, "Stopped by /stop.")
         self.assertEqual(events[-1].event, "cancelled")
         self.assertEqual(events[-1].trigger, "/stop")
+
+    def test_records_from_the_retired_do_command_load_and_recover(self) -> None:
+        # The retired /do command wrote its task straight into "running" with
+        # source chat-task and trigger /do; such records must survive a restart.
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            task_queue_path(root).parent.mkdir(parents=True, exist_ok=True)
+            task_queue_path(root).write_text(
+                json.dumps(
+                    {
+                        "next_id": 8,
+                        "pending": [],
+                        "running": {
+                            "id": 7,
+                            "chat_id": 42,
+                            "text": "old do work",
+                            "created_at": "2026-11-01T10:00:00+00:00",
+                            "started_at": "2026-11-01T10:00:00+00:00",
+                            "status": "running",
+                            "status_message_id": 3001,
+                            "source": "chat-task",
+                            "initiated_by": "human",
+                            "trigger": "/do",
+                            "attempt": 1,
+                            "max_attempts": 3,
+                            "worker_id": "dead-worker",
+                            "worker_pid": 999_999,
+                        },
+                        "history": [
+                            {
+                                "id": 6,
+                                "chat_id": 42,
+                                "text": "earlier do work",
+                                "created_at": "2026-10-31T10:00:00+00:00",
+                                "completed_at": "2026-10-31T10:05:00+00:00",
+                                "status": "completed",
+                                "result": "Done.",
+                                "source": "chat-task",
+                                "trigger": "/do",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded = task_queue_status(root)
+            event = record_task_event(loaded.running, "created", root, event_actor="human", trigger="/do")
+            recovered = recover_interrupted_task(root)
+            restarted = begin_next_task(root)
+            events = load_task_events(root, task_id=7)
+
+        self.assertEqual((loaded.running.id, loaded.running.source, loaded.running.trigger), (7, "chat-task", "/do"))
+        self.assertEqual([(job.id, job.trigger) for job in loaded.history], [(6, "/do")])
+        self.assertEqual((event.source, event.trigger), ("chat-task", "/do"))
+        self.assertEqual((recovered.id, recovered.status, recovered.status_message_id), (7, "pending", 3001))
+        self.assertEqual((restarted.id, restarted.trigger, restarted.source), (7, "/do", "chat-task"))
+        self.assertEqual(events[0].trigger, "/do")
 
     def test_recover_interrupted_task_requeues_with_status_message(self) -> None:
         with TemporaryDirectory() as temp:
@@ -952,7 +978,7 @@ class EnochTaskQueueTests(unittest.TestCase):
         checked_at = "2026-08-16T21:30:00+00:00"
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "finish after crash", root)
+            running = _start_task(42, "finish after crash", root)
             claimed = claim_running_task(running.id, "worker-one", 999_999, root)
             assert claimed is not None
             recorded = record_task_terminal_evidence(
@@ -993,7 +1019,7 @@ class EnochTaskQueueTests(unittest.TestCase):
     ) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "incomplete review", root)
+            running = _start_task(42, "incomplete review", root)
             claimed = claim_running_task(running.id, "worker-one", 999_999, root)
             assert claimed is not None
             conflict = reconcile_running_task(
@@ -1035,7 +1061,7 @@ class EnochTaskQueueTests(unittest.TestCase):
     def test_reconciliation_retries_known_nonterminal_progress(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "resume captured work", root)
+            running = _start_task(42, "resume captured work", root)
             claimed = claim_running_task(running.id, "worker-one", 999_999, root)
             assert claimed is not None
             record_task_runtime_result(
@@ -1085,7 +1111,7 @@ class EnochTaskQueueTests(unittest.TestCase):
     def test_reconciliation_accepts_structured_published_review_identity(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "publish review", root)
+            running = _start_task(42, "publish review", root)
             claimed = claim_running_task(running.id, "worker-one", 999_999, root)
             assert claimed is not None
             published = record_task_publication(
@@ -1122,7 +1148,7 @@ class EnochTaskQueueTests(unittest.TestCase):
             return_value=timestamp,
         ):
             root = Path(temp)
-            running = begin_direct_task(42, "renew lease", root)
+            running = _start_task(42, "renew lease", root)
             claimed = claim_running_task(running.id, "worker-one", 999_999, root)
             assert claimed is not None
             request = TaskReconciliationRequest(
@@ -1236,7 +1262,7 @@ class EnochTaskQueueTests(unittest.TestCase):
     def test_active_worker_lease_prevents_recovery_and_stale_finalization(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            running = begin_direct_task(42, "owned work", root)
+            running = _start_task(42, "owned work", root)
             claimed = claim_running_task(running.id, "worker-one", os.getpid(), root)
 
             recovered = recover_interrupted_task(root)
@@ -1267,7 +1293,7 @@ class EnochTaskQueueTests(unittest.TestCase):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             worktree = root / "task-worktree"
-            running = begin_direct_task(42, "recover work", root)
+            running = _start_task(42, "recover work", root)
             claim_running_task(running.id, "dead-worker", 999999, root)
             record_task_worktree(
                 running.id,

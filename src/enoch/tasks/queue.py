@@ -582,10 +582,10 @@ def enqueue_task_front(
     thread_id: MessageId | None = None,
     context: str = "",
     context_source: str = "",
-    source: str = "chat-task",
+    source: str = "task",
     initiated_by: str = "human",
     event_actor: str = "human",
-    trigger: str = "/do",
+    trigger: str = "/task",
     candidate_id: str = "",
     parent_task_id: int | None = None,
     evidence_source: str = "",
@@ -662,103 +662,6 @@ def enqueue_task_front(
         _write_queue(data, root)
         _record_task_event_safely(job, "created", root, event_actor=event_actor, trigger=trigger)
         _record_task_event_safely(job, "queued", root, event_actor=event_actor, trigger=trigger)
-        return job
-
-
-def begin_direct_task(
-    chat_id: ConversationId,
-    text: str,
-    root: Path | None = None,
-    *,
-    thread_id: MessageId | None = None,
-    context: str = "",
-    context_source: str = "",
-    source: str = "chat-task",
-    initiated_by: str = "human",
-    event_actor: str = "human",
-    trigger: str = "/do",
-    candidate_id: str = "",
-    parent_task_id: int | None = None,
-    evidence_source: str = "",
-    signal_actor: str = "",
-    candidate_actor: str = "",
-    approval_actor: str = "",
-    parent_candidate_id: str = "",
-    source_task_id: int | None = None,
-    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-    timeout_seconds: int | None = None,
-    required_capabilities: tuple[str, ...] = (),
-    idempotency_key: str = "",
-    extension_metadata: dict[str, JsonValue] | None = None,
-    extension_artifact_refs: tuple[ExtensionArtifactReference, ...] = (),
-    execution_lane: str = "",
-    merge_policy: str = "",
-) -> TaskJob:
-    cleaned = " ".join(text.split())
-    if not cleaned:
-        raise ValueError("Task text is required.")
-    source = normalize_task_source(source)
-    initiated_by = normalize_task_initiator(initiated_by)
-    max_attempts = _required_positive_int(max_attempts, "Task max attempts")
-    timeout_seconds = _optional_positive_int(timeout_seconds, "Task timeout")
-    required_capabilities = TaskRequirements(required_capabilities).capabilities
-    extension_metadata = normalize_extension_metadata(extension_metadata)
-    extension_artifact_refs = normalize_extension_artifact_references(
-        extension_artifact_refs
-    )
-    require_extension_payload_namespace(
-        context_source.strip(),
-        extension_metadata,
-        extension_artifact_refs,
-    )
-    execution_lane = require_extension_lane_namespace(
-        context_source.strip(),
-        execution_lane,
-    )
-    with _queue_transaction(root):
-        data = _load_queue(root)
-        if existing := _find_task_by_idempotency_key(data, idempotency_key):
-            raise TaskAlreadyExists(existing)
-        if _parse_job(data.get("running")) is not None:
-            raise RuntimeError("A task is already running.")
-        if _section_jobs(data, "awaiting"):
-            raise RuntimeError("A completion gate holds direct work; enqueue declared children instead.")
-        job = TaskJob(
-            id=_next_id(data),
-            chat_id=chat_id,
-            text=cleaned,
-            created_at=current_time(),
-            thread_id=normalize_message_id(thread_id),
-            started_at=current_time(),
-            status="running",
-            context=context.strip(),
-            context_source=context_source.strip(),
-            source=source,
-            initiated_by=initiated_by,
-            trigger=trigger.strip(),
-            candidate_id=candidate_id.strip(),
-            parent_task_id=_positive_int(parent_task_id),
-            evidence_source=evidence_source.strip().lower(),
-            signal_actor=_normalize_provenance_actor(signal_actor),
-            candidate_actor=_normalize_provenance_actor(candidate_actor),
-            approval_actor=_normalize_provenance_actor(approval_actor),
-            parent_candidate_id=parent_candidate_id.strip(),
-            source_task_id=_positive_int(source_task_id),
-            attempt=1,
-            max_attempts=max_attempts,
-            timeout_seconds=timeout_seconds,
-            required_capabilities=required_capabilities,
-            extension_metadata=extension_metadata,
-            extension_artifact_refs=extension_artifact_refs,
-            execution_lane=execution_lane,
-            idempotency_key=idempotency_key.strip(),
-            merge_policy=_merge_policy(merge_policy),
-        )
-        data["running"] = _job_to_dict(job)
-        data["next_id"] = job.id + 1
-        _write_queue(data, root)
-        _record_task_event_safely(job, "created", root, event_actor=event_actor, trigger=trigger)
-        _record_task_event_safely(job, "started", root, event_actor="system", trigger="task-runner")
         return job
 
 

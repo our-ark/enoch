@@ -133,7 +133,7 @@ the loop and retain their normal asynchronous lifecycle. After accepted work the
 runtime gets one reply turn without actions. The one exception is the next step
 of an ordered series the human approved: `task --after=<id>`, with the task id
 from the previous receipt (see [Task dependencies](workflows.md#task-dependencies)).
-So a series is queued in one message. Every `task` and `do` receipt the runtime
+So a series is queued in one message. Every `task` receipt the runtime
 reads names the task id, also when the human's receipt is a task status
 message. Repository work runs
 inside managed task workspaces, rather than granting the conversation runtime

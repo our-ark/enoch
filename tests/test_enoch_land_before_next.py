@@ -40,6 +40,7 @@ from enoch.app.task_board import render_task_board
 from enoch.commands import config_status, pr_usage
 from enoch.identity import load_identity
 from enoch.prompt_append import conversation_session_instructions, conversation_turn_prompt, work_request_prompt
+from enoch.providers.contracts import ChatEvent
 from enoch.tasks.config import pr_auto_merge_enabled, save_auto_update, save_pr_auto_merge
 from enoch.tasks.queue import (
     _job_to_dict,
@@ -504,11 +505,13 @@ class LandBeforeNextTests(unittest.TestCase):
             ("build it", "never"), ("build more", ""),
         ])
 
-        with patch.object(app, "_start_direct_work_worker") as start:
-            app._do("room-1", "/do --merge=auto ship it")
-        direct = start.call_args.args[0]
-        self.assertEqual((direct.text, direct.merge_policy), ("ship it", "auto"))
-        self.assertIn("merge when ready", app.client.sent[-1][1])
+        # A typed /do runs as /task, override included.
+        app.handle_event(
+            ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="/do --merge=auto ship it")
+        )
+        pending = task_queue_status(self.root).pending
+        self.assertEqual((pending[-1].text, pending[-1].merge_policy, pending[-1].trigger), ("ship it", "auto", "/task"))
+        self.assertEqual(app.client.sent[-1][1], f"Queued #{pending[-1].id}.")
 
     def test_agent_task_action_carries_the_override_through_the_same_parser(self) -> None:
         from enoch.app.conversation import ConversationAction
@@ -534,7 +537,10 @@ class LandBeforeNextTests(unittest.TestCase):
         reply = app._task("room-1", "/task --automerge=yes build it")
         self.assertIn("Unknown request option --automerge", reply)
         self.assertIn("Nothing was queued.", reply)
-        self.assertIn("Nothing was started.", app._do("room-1", "/do --merge=sometimes x"))
+        app.handle_event(
+            ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="/do --merge=sometimes x")
+        )
+        self.assertIn("--merge must be one of: auto, never. Nothing was queued.", app.client.sent[-1][1])
         self.assertEqual(task_queue_status(self.root).pending, ())
 
     def test_pr_auto_merge_command_is_locked_and_persists(self) -> None:
@@ -595,16 +601,6 @@ class LandBeforeNextTests(unittest.TestCase):
         app._run_task_worker()
         self.assertEqual(ran, [fix.id])
         self.assertEqual([job.text for job in task_queue_status(self.root).pending], ["next feature"])
-
-    def test_hold_also_queues_do_instead_of_running_it(self) -> None:
-        app, _forge = self._held()
-
-        with patch.object(app, "_start_direct_work_worker") as start:
-            reply = app._do("room-1", "/do quick fix")
-
-        start.assert_not_called()
-        self.assertIn("Waiting for #91 to land.", reply)
-        self.assertEqual([job.text for job in task_queue_status(self.root).pending], ["quick fix"])
 
     def test_no_hold_without_a_pending_merge(self) -> None:
         app = self._app(self._pending_forge())
