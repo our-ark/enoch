@@ -408,8 +408,8 @@ class EndedTaskReviewTests(unittest.TestCase):
             task_id=original.id, path=self.root / "task-worktree", branch=TASK_BRANCH
         )
 
-        with patch("enoch.app.core.task_worktree_state", return_value=state), patch(
-            "enoch.app.core.remove_managed_task_worktree"
+        with patch("enoch.app.worktree_commands.task_worktree_state", return_value=state), patch(
+            "enoch.app.worktree_commands.remove_managed_task_worktree"
         ) as remove:
             for action in (f"cleanup {original.id}", f"discard {original.id} force"):
                 with self.subTest(action=action):

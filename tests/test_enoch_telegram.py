@@ -980,7 +980,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("/worktree cleanup <task-id>", reply)
         self.assertIn("/worktree discard <task-id> force", reply)
 
-    @patch("enoch.app.core.list_task_worktrees")
+    @patch("enoch.app.worktree_commands.list_task_worktrees")
     def test_worktree_lists_branch_path_and_linked_task(
         self,
         list_task_worktrees: MagicMock,
@@ -1004,7 +1004,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("task path #7 [dirty] enoch/main-task-7-example", reply)
         self.assertIn(str(path), reply)
 
-    @patch("enoch.app.core.task_worktree_state")
+    @patch("enoch.app.worktree_commands.task_worktree_state")
     def test_worktree_show_includes_changed_files(
         self,
         task_worktree_state: MagicMock,
@@ -1026,8 +1026,8 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("- README.md", reply)
         self.assertIn("- src/enoch/app/core.py", reply)
 
-    @patch("enoch.app.core.remove_managed_task_worktree")
-    @patch("enoch.app.core.task_worktree_state")
+    @patch("enoch.app.worktree_commands.remove_managed_task_worktree")
+    @patch("enoch.app.worktree_commands.task_worktree_state")
     def test_worktree_cleanup_requires_locked_chat(
         self,
         task_worktree_state: MagicMock,
@@ -1047,9 +1047,9 @@ class EnochTelegramTests(unittest.TestCase):
         task_worktree_state.assert_not_called()
         remove_managed_task_worktree.assert_not_called()
 
-    @patch("enoch.app.core._active_tasks_for_worktree")
-    @patch("enoch.app.core.remove_managed_task_worktree")
-    @patch("enoch.app.core.task_worktree_state")
+    @patch("enoch.app.worktree_commands._active_tasks_for_worktree")
+    @patch("enoch.app.worktree_commands.remove_managed_task_worktree")
+    @patch("enoch.app.worktree_commands.task_worktree_state")
     def test_worktree_cleanup_refuses_worktree_used_by_active_retry(
         self,
         task_worktree_state: MagicMock,
@@ -1083,9 +1083,9 @@ class EnochTelegramTests(unittest.TestCase):
         remove_managed_task_worktree.assert_not_called()
 
     @patch("enoch.app.core._record_system_event")
-    @patch("enoch.app.core._active_tasks_for_worktree", return_value=())
-    @patch("enoch.app.core.remove_managed_task_worktree")
-    @patch("enoch.app.core.task_worktree_state")
+    @patch("enoch.app.worktree_commands._active_tasks_for_worktree", return_value=())
+    @patch("enoch.app.worktree_commands.remove_managed_task_worktree")
+    @patch("enoch.app.worktree_commands.task_worktree_state")
     def test_worktree_discard_requires_explicit_force_and_removes_inactive_worktree(
         self,
         task_worktree_state: MagicMock,
