@@ -21,11 +21,10 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from enoch.app.core import (
-    CI_REPAIR_TRIGGER,
     EnochApplication,
     TaskContextSnapshot,
 )
-from enoch.app.reviews import _repository_from_remote_url
+from enoch.app.reviews import CI_REPAIR_TRIGGER, _repository_from_remote_url
 from enoch.app.auto_update import LandedReview
 from enoch.app.execution_context import CURRENT_TASK_WORKER_ID
 from enoch.app.merge_policy import (
