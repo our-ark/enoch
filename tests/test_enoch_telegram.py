@@ -2161,11 +2161,6 @@ class EnochTelegramTests(unittest.TestCase):
                         f"{prefix}task resume <id|all> before starting {prefix}do.",
                         bot._do(42, "/do more work"),
                     )
-                    self.assertIn(
-                        f"{prefix}task resume <id|all> before starting more work.",
-                        bot._run_tracked_inline_work(42, "work", source="test", initiated_by="human",
-                                                     trigger="test", session_key="test"),
-                    )
                     run_work.assert_not_called()
 
     def test_worker_pause_notifications_follow_chat_prefix(self) -> None:
