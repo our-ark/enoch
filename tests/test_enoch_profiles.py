@@ -243,26 +243,33 @@ class EnochProfileTests(unittest.TestCase):
         self.assertTrue(work_message.startswith("Research task #7\n"))
         self.assertTrue(final_message.startswith("Research task #7 final update\n"))
 
-    def test_profile_can_require_queued_work(self) -> None:
-        profile = AgentProfile(
-            name="researcher",
-            workflow=WorkflowPolicy(allow_direct_work=False),
-        )
-        with TemporaryDirectory() as temp:
-            chat = _Chat()
-            app = EnochApplication(
-                load_identity(),
-                Path(temp),
-                chat,
-                runtime=_Runtime(),
-                profile=profile,
+    def test_deprecated_allow_direct_work_is_accepted_and_ignored(self) -> None:
+        # Profiles written for the retired /do command still load; /do runs as /task.
+        self.assertTrue(WorkflowPolicy().allow_direct_work)
+        self.assertEqual(WorkflowPolicy(allow_direct_work="legacy").task_options(), {})
+        for allow_direct_work in (False, True):
+            profile = AgentProfile(
+                name="researcher",
+                workflow=WorkflowPolicy(max_attempts=2, allow_direct_work=allow_direct_work),
             )
+            with self.subTest(allow_direct_work=allow_direct_work), TemporaryDirectory() as temp:
+                chat = _Chat()
+                app = EnochApplication(
+                    load_identity(),
+                    Path(temp),
+                    chat,
+                    runtime=_Runtime(),
+                    profile=profile,
+                )
+                with patch.object(app, "_maybe_start_task_worker"):
+                    app.handle_event(_event("/do investigate now"))
+                queue_status = task_queue_status(Path(temp))
 
-            app.handle_event(_event("/do investigate now"))
-            queue_status = task_queue_status(Path(temp))
-
-        self.assertIn("does not permit immediate /do work", chat.sent[-1][1])
-        self.assertEqual(queue_status.pending_count, 0)
+                self.assertNotIn("does not permit", chat.sent[-1][1])
+                self.assertEqual(
+                    [(job.text, job.trigger, job.max_attempts) for job in queue_status.pending],
+                    [("investigate now", "/task", 2)],
+                )
 
     def test_prompt_contributors_receive_purpose_and_extend_runtime_input(self) -> None:
         purposes: list[str] = []
@@ -318,6 +325,22 @@ class EnochProfileTests(unittest.TestCase):
         )
         with TemporaryDirectory() as temp:
             with self.assertRaisesRegex(ProfileError, "conflicts with core commands: /task"):
+                EnochApplication(
+                    load_identity(),
+                    Path(temp),
+                    _Chat(),
+                    runtime=_Runtime(),
+                    profile=profile,
+                )
+
+    def test_profile_cannot_claim_the_retired_do_command(self) -> None:
+        # A typed /do runs as /task, so no profile may take the name over.
+        profile = AgentProfile(
+            name="researcher",
+            commands=(CommandSpec("do", "shadow do", lambda _context: "no"),),
+        )
+        with TemporaryDirectory() as temp:
+            with self.assertRaisesRegex(ProfileError, "conflicts with core commands: /do"):
                 EnochApplication(
                     load_identity(),
                     Path(temp),

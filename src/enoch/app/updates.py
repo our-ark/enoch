@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-import threading
 
 from enoch.channel import provider_label
 from enoch.app.activity import record_system_event as _record_system_event
@@ -411,18 +410,10 @@ class UpdatesMixin:
         )
 
     def _restart_blocking_tasks(self) -> tuple[int, ...]:
-        """Tasks a restart would interrupt: the running task and live direct workers."""
+        """Tasks a restart would interrupt: the running task."""
 
-        task_ids: list[int] = []
         running = self.workflow.inspect().running
-        if running is not None:
-            task_ids.append(running.id)
-        current = threading.current_thread()
-        for task_id, worker in tuple(self._direct_workers.items()):
-            if worker is current or not worker.is_alive() or task_id in task_ids:
-                continue
-            task_ids.append(task_id)
-        return tuple(task_ids)
+        return (running.id,) if running is not None else ()
 
     def _resume_tasks_interrupted_by_restart(
         self,

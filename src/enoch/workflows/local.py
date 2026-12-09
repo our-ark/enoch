@@ -17,7 +17,6 @@ from enoch.tasks.queue import (
     TaskReconciliationRequest,
     TaskReconciliationResult,
     TaskTerminalEvidence,
-    begin_direct_task,
     begin_next_task,
     cancel_running_task,
     cancel_task,
@@ -205,18 +204,13 @@ class LocalWorkflowEngine:
         function = {
             "queued": enqueue_task,
             "front": enqueue_task_front,
-            "direct": begin_direct_task,
         }.get(mode)
         if function is None:
             raise ValueError(f"Unknown workflow enqueue mode {mode!r}.")
         if depends_on is not None and mode != "queued":
             raise ValueError("Only queued tasks can wait for an earlier task.")
-        resolved_source = source or (
-            "task" if mode == "queued" else "chat-task"
-        )
-        resolved_trigger = trigger or (
-            "/task" if mode == "queued" else "/do"
-        )
+        resolved_source = source or "task"
+        resolved_trigger = trigger or "/task"
         with self._mutation():
             return function(
                 conversation_id,

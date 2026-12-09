@@ -234,7 +234,6 @@ class ExtensionRecoveryApplicationTests(_AppTestCase):
         self.assertIn("operator attention", self.send("/status"))
         self.assertIn("needs attention", self.send("/queue"))
         self.assertIn("task retry", self.send(f"/task resume {job.id}"))
-        self.assertIn("operator attention", self.send("/do new work"))
         self.assertEqual(self.app.runtime_access.paused_tasks(), ())
         self.assertEqual(self.app._auto_resume_paused_tasks(), ())
         self.send(f"/task retry {job.id}")

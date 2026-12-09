@@ -36,6 +36,7 @@ from enoch.tasks.queue import (
     complete_task,
     enqueue_task,
     retry_failed_task,
+    task_queue_path,
     task_queue_status,
 )
 
@@ -208,20 +209,6 @@ class UpdateDefersRestartTests(_AppTestCase):
         self.assertEqual([job.status for job in status.history], ["completed"])
         self.assertEqual([job.id for job in status.pending], [2])
 
-    def test_live_direct_worker_blocks_restart(self) -> None:
-        worker = MagicMock()
-        worker.is_alive.return_value = True
-        self.app._direct_workers[7] = worker
-
-        reply = self.send("/update")
-
-        self.assertEqual(reply, "Updated to abcdef0; will restart after task #7 finishes.")
-        self.maybe_start()
-        self.schedule_restart.assert_not_called()
-        worker.is_alive.return_value = False
-        self.maybe_start()
-        self.schedule_restart.assert_called_once_with(self.root)
-
     def test_update_when_idle_restarts_after_reply_as_before(self) -> None:
         reply = self.send("/update")
 
@@ -320,17 +307,12 @@ class DurableRestartApplicationTests(_AppTestCase):
 
     def test_status_shows_reason_and_current_blockers_then_cancellation(self) -> None:
         self.queue("work")
-        running = self.start_running()
-        worker = MagicMock()
-        worker.is_alive.return_value = True
-        self.app._direct_workers[7] = worker
+        self.start_running()
         self.send("/update")
 
         status = self.send("/status")
         self.assertIn("Restart: pending (update)", status)
-        self.assertIn("Waiting for: tasks #1 and #7", status)
-        complete_task(running.id, self.root, "done")
-        self.assertIn("Waiting for: task #7", self.send("/status"))
+        self.assertIn("Waiting for: task #1", status)
         self.send("/restart cancel")
         self.assertIn("Restart: none pending", self.send("/status"))
         self.assertIsNone(self.request())
@@ -340,13 +322,18 @@ class DurableRestartApplicationTests(_AppTestCase):
         self.assertIn("Restart: scheduled", self.send("/status"))
         self.assertEqual(self.request()["phase"], "scheduled")
 
-    def test_new_direct_work_is_not_started_during_restart(self) -> None:
+    def test_typed_do_queues_during_restart_like_task(self) -> None:
+        # The retired /do runs as /task: it queues for after the restart.
+        self.queue("running")
+        self.start_running()
         self.send("/restart")
-        with patch.object(self.app, "_run_direct_work_with_status") as run:
-            reply = self.send("/do new work")
-        self.assertIn("waiting to restart", reply)
-        self.assertIn("/task <request>", reply)
-        run.assert_not_called()
+        self.assertEqual(self.request()["phase"], "waiting")
+
+        self.send("/do new work")
+
+        pending = task_queue_status(self.root).pending
+        self.assertEqual([(job.text, job.trigger) for job in pending], [("new work", "/task")])
+        self.assertEqual(self.request()["phase"], "waiting")
 
     def test_crash_during_drain_releases_hold_and_resumes_queue(self) -> None:
         self.queue("interrupted", "next")
@@ -525,6 +512,48 @@ class InterruptedTaskTests(_AppTestCase):
         triggers = [(event.event, event.trigger) for event in load_task_events(self.root, task_id=1)]
         self.assertIn(("paused", "daemon-restart"), triggers)
         self.assertEqual(triggers[-1], ("resumed", "daemon-restarted"))
+
+    def test_running_task_from_the_retired_do_command_recovers_after_restart(self) -> None:
+        # An older daemon started this with /do: written straight into running.
+        task_queue_path(self.root).parent.mkdir(parents=True, exist_ok=True)
+        task_queue_path(self.root).write_text(
+            json.dumps(
+                {
+                    "next_id": 2,
+                    "pending": [],
+                    "running": {
+                        "id": 1,
+                        "chat_id": 42,
+                        "text": "old do work",
+                        "created_at": "2026-11-01T10:00:00+00:00",
+                        "started_at": "2026-11-01T10:00:00+00:00",
+                        "status": "running",
+                        "source": "chat-task",
+                        "initiated_by": "human",
+                        "trigger": "/do",
+                        "attempt": 1,
+                        "max_attempts": 3,
+                        "worker_id": "dead-worker",
+                        "worker_pid": 999_999,
+                    },
+                    "history": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        self.app = self.new_app()
+
+        (recovered,) = task_queue_status(self.root).pending
+        self.assertEqual((recovered.id, recovered.trigger, recovered.source), (1, "/do", "chat-task"))
+        self.assertIn("old do work", self.send("/task show 1"))
+        self.assertIn("old do work", self.send("/queue"))
+        with patch.object(self.app, "_run_direct_work", return_value="done") as run:
+            self.app._run_task_job(self.start_running())
+        # It runs through the /task executor, in a task session.
+        self.assertTrue(run.call_args.kwargs["session_key"].endswith(":42:task:1"))
+        (finished,) = task_queue_status(self.root).history
+        self.assertEqual((finished.id, finished.status, finished.trigger), (1, "completed", "/do"))
 
     def test_interruption_on_last_attempt_fails_retryable(self) -> None:
         self.send("/task work")

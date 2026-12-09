@@ -54,8 +54,10 @@ class ValidationRepairTests(unittest.TestCase):
         return app, runtime, chat, repository, review
 
     def run_task(self, app):
-        job = app.workflow.enqueue('room-1', 'Implement value 2', mode='direct', context='Keep the existing API.')
-        app._run_direct_task_job(job, session_key='same-task-session')
+        app.workflow.enqueue('room-1', 'Implement value 2', context='Keep the existing API.')
+        job = app.workflow.start_next()
+        self.assertIsNotNone(job)
+        app._run_task_job(job)
         return app.workflow.find(job.id)
 
     def test_real_failing_test_is_repaired_then_published_once(self):

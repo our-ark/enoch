@@ -571,12 +571,13 @@ class AppDependencyTests(unittest.TestCase):
         self.assertTrue(result.stop and result.then_reply)
         self.assertIn("Starts after #1 completed and its PR landed.", self._sent()[-1])
 
-        # A series may start with do; its receipt names the task too.
+        # A series may start with the retired do action; it runs as task, and
+        # its receipt names the task too.
         cancel_task(1, self.root)
         cancel_task(2, self.root)
-        with patch.object(self.app, "_start_direct_work_worker"):
-            started = self.app._execute_conversation_action(event, ConversationAction("do", "step one"), 1)
-        self.assertEqual(started.text, "Started #3.")
+        started = self.app._execute_conversation_action(event, ConversationAction("do", "step one"), 1)
+        self.assertEqual(started.text, "Queued #3.")
+        self.assertTrue(started.stop and started.then_reply)
         self.assertTrue(
             self.app._execute_conversation_action(
                 event, ConversationAction("task", "--after=3 step two"), 2
@@ -591,9 +592,48 @@ class AppDependencyTests(unittest.TestCase):
         reply = self.app._task("room-1", f"/task --after={failed.id} step two")
         self.assertIn(f"#{failed.id} failed", reply)
         self.assertIn("Nothing was queued.", reply)
-        reply = self.app._do("room-1", f"/do --after={failed.id} step two")
-        self.assertIn("--after only works with /task", reply)
+        # A typed /do runs as /task, so its --after is checked the same way.
+        self.app.handle_event(
+            ChatEvent(cursor="2", conversation_id="room-1", message_id="2", text=f"/do --after={failed.id} step two")
+        )
+        self.assertIn(f"#{failed.id} failed", self._sent()[-1])
+        self.assertIn("Nothing was queued.", self._sent()[-1])
         self.assertEqual(task_queue_status(self.root).pending, ())
+
+    def test_typed_do_runs_as_task_with_after_and_merge(self) -> None:
+        first = enqueue_task("room-1", "step one", self.root)
+
+        self.app.handle_event(
+            ChatEvent(
+                cursor="1", conversation_id="room-1", message_id="1",
+                text=f"/do@enoch_bot --after={first.id} --merge=never step two",
+            )
+        )
+
+        (_first, second) = task_queue_status(self.root).pending
+        self.assertEqual(
+            (second.text, second.depends_on, second.merge_policy, second.trigger, second.source),
+            ("step two", first.id, "never", "/task", "task"),
+        )
+        self.assertEqual(self._sent()[-1], f"Queued #{second.id} (after #{first.id}).")
+
+    def test_do_action_runs_as_task_with_after_and_merge(self) -> None:
+        first = enqueue_task("room-1", "step one", self.root)
+        event = ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="hi")
+
+        result = self.app._execute_conversation_action(
+            event, ConversationAction("do", f"--merge=auto --after={first.id} step two"), 0
+        )
+
+        (_first, second) = task_queue_status(self.root).pending
+        self.assertEqual(
+            (second.text, second.depends_on, second.merge_policy, second.trigger),
+            ("step two", first.id, "auto", "/task"),
+        )
+        self.assertEqual(result.text, f"Queued #{second.id} (after #{first.id}).")
+        # Accepted work, exactly like task: one reply turn follows.
+        self.assertTrue(result.stop and result.then_reply)
+        self.assertFalse(result.read_only)
 
     def test_help_index_and_instructions_document_after(self) -> None:
         self.assertIn("--after=<id> <request>", help_message("task"))
@@ -1152,7 +1192,7 @@ class SeriesInOneMessageTests(unittest.TestCase):
                     action("task", "step one"),
                     action("task", "--after=94 step two"),
                     action("task", "--after=95 step three"),
-                    action("do", "something else"),
+                    action("backlog", "something else"),
                 ]),
                 execute=execute,
                 persist=_persist,
@@ -1207,7 +1247,9 @@ class SeriesInOneMessageTests(unittest.TestCase):
         self.assertTrue(chains_queued_work(ConversationAction("task", "--merge=never --after=94 x")))
         self.assertFalse(chains_queued_work(ConversationAction("task", "step two")))
         self.assertFalse(chains_queued_work(ConversationAction("task", "--after=x step two")))
-        self.assertFalse(chains_queued_work(ConversationAction("do", "--after=94 step two")))
+        # The retired do action runs as task, so its --after chains the same way.
+        self.assertTrue(chains_queued_work(ConversationAction("do", "--after=94 step two")))
+        self.assertFalse(chains_queued_work(ConversationAction("do", "step two")))
         self.assertFalse(chains_queued_work(ConversationAction("pr", "merge 91")))
 
 

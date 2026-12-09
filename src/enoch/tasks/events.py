@@ -36,6 +36,7 @@ TASK_SOURCES = {
     "learning",
     "brainstorming",
     "task",
+    # Tasks started by the retired /do command; kept so their records still load.
     "chat-task",
 }
 TASK_INITIATORS = {"human", "agent"}

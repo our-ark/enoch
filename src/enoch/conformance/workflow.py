@@ -190,7 +190,9 @@ class WorkflowEngineConformanceMixin:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             engine = self._new_engine(root)
-            running = engine.enqueue(42, "terminal crash point", mode="direct")
+            engine.enqueue(42, "terminal crash point")
+            running = engine.start_next()
+            assert running is not None
             claimed = engine.claim(running.id, "conformance-worker", 999_999)
             assert claimed is not None
             recorded = engine.record_terminal_evidence(
@@ -225,7 +227,9 @@ class WorkflowEngineConformanceMixin:
         with TemporaryDirectory() as directory:
             root = Path(directory)
             engine = self._new_engine(root)
-            running = engine.enqueue(42, "live worker", mode="direct")
+            engine.enqueue(42, "live worker")
+            running = engine.start_next()
+            assert running is not None
             claimed = engine.claim(running.id, "conformance-worker", os.getpid())
             assert claimed is not None
             recorded = engine.record_terminal_evidence(

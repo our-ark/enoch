@@ -1039,10 +1039,10 @@ def review_merge_rules(prefix: str = "/") -> str:
                 "merged automatically."
             ),
             (
-                "- A do or task request may start with --merge=auto (merge when ready, even when "
+                "- A task request may start with --merge=auto (merge when ready, even when "
                 "auto-merge is off) or --merge=never (don't merge). Add one only when the human's "
-                "current message explicitly says so. A task request may also start with "
-                "--after=<task id> to wait for that task's PR to land; other -- options are rejected."
+                "current message explicitly says so. It may also start with --after=<task id> to "
+                "wait for that task's PR to land; other -- options are rejected."
             ),
             (
                 "- Conflicts are never resolved automatically; conflicted, draft and closed reviews "
@@ -1078,8 +1078,8 @@ def pr_usage(prefix: str = "/") -> str:
                 "A PR from a task that timed out, failed or was stopped is recorded and its "
                 "CI watched, but it is never merged automatically: merge it yourself or retry "
                 "the task to continue on it. "
-                "Per task, start a do or task request with --merge=never (don't merge) or "
-                "--merge=auto (merge when ready, even when off). A task request may also start "
+                "Per task, start a task request with --merge=never (don't merge) or "
+                "--merge=auto (merge when ready, even when off). It may also start "
                 "with --after=<task id> (see help task); other options are rejected."
             ),
             (
@@ -1178,20 +1178,6 @@ def _start_usage(prefix: str) -> str:
     )
 
 
-def _do_usage(prefix: str) -> str:
-    command = f"{prefix}do"
-    return "\n".join(
-        [
-            "Do commands:",
-            f"{command} <request> - run work now instead of queueing it",
-            (
-                f"{command} --merge=auto|never <request> - merge this work's PR when it is ready, "
-                f"or never, regardless of {prefix}pr auto-merge"
-            ),
-        ]
-    )
-
-
 def _task_usage(prefix: str) -> str:
     command = f"{prefix}task"
     return "\n".join(
@@ -1200,7 +1186,7 @@ def _task_usage(prefix: str) -> str:
             f"{command} <request> - queue background work for Enoch",
             (
                 f"{command} --merge=auto|never <request> - merge this task's PR when it is "
-                f"ready, or never, regardless of {prefix}pr auto-merge (also for {prefix}do)"
+                f"ready, or never, regardless of {prefix}pr auto-merge"
             ),
             (
                 f"{command} --after=<id> <request> - start only after task <id> completed and "
@@ -1383,10 +1369,6 @@ CORE_COMMANDS = (
             "fresh session with the next message"
         ),
         read_only_forms=("",),
-    ),
-    CoreCommand(
-        "do", "do", "Work", "<request>", "run work now instead of queueing it", _do_usage,
-        index="[--merge=auto|never] <request> - run work now instead of queueing it",
     ),
     CoreCommand(
         "task",
@@ -1581,3 +1563,23 @@ def core_command(name: str) -> CoreCommand | None:
 
 def core_command_names() -> frozenset[str]:
     return frozenset(_CORE_COMMAND_INDEX)
+
+
+# Retired command names that still run as their replacement. They are not in
+# the registry, the command index or help. /do ran work now instead of
+# queueing it; /task already starts right away when the queue is idle, so a
+# typed /do and the chat agent's ``do`` action now run as /task, options too.
+RETIRED_COMMAND_ALIASES = {"do": "task"}
+
+
+def retired_command_target(name: str) -> str | None:
+    """The core command a retired command name runs as, or None."""
+
+    normalized = name.strip().lower().lstrip("/")
+    return RETIRED_COMMAND_ALIASES.get(normalized)
+
+
+def reserved_command_names() -> frozenset[str]:
+    """Core command names and retired aliases: no profile or extension may use them."""
+
+    return frozenset(_CORE_COMMAND_INDEX) | frozenset(RETIRED_COMMAND_ALIASES)

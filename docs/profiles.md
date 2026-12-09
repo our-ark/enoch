@@ -7,8 +7,7 @@ surfaces:
 - `CommandSpec` adds chat commands without replacing core commands.
 - `PromptContext` contributors add profile-specific context to conversation,
   image, task-context, and task prompts.
-- `WorkflowPolicy` sets persisted task timeout and retry defaults and may
-  require immediate `/do` requests to use the governed queue instead.
+- `WorkflowPolicy` sets persisted task timeout and retry defaults.
 - `ProfilePresentation` supplies bounded display, help-section, and task-status
   labels without replacing core command semantics.
 - `LifecycleHooks` observe application initialization, startup, polling runs,
@@ -54,7 +53,6 @@ def create_profile(root=None):
         workflow=WorkflowPolicy(
             timeout_seconds=20 * 60,
             max_attempts=2,
-            allow_direct_work=False,
         ),
         presentation=ProfilePresentation(
             display_name="Researcher",
@@ -143,14 +141,15 @@ Extensions should use `private_path()` for operational state and
 
 `WorkflowPolicy.timeout_seconds` and `max_attempts` are copied into every task
 created by the active application profile, including profile commands, `/task`,
-`/do`, promoted backlog work, cron work, and evolve work. The values live on
+promoted backlog work, cron work, and evolve work. The values live on
 the task record, so pause, restart, recovery, and manual retry preserve the
 decision that was made when the task was queued. Unset values retain Enoch's
 configured timeout and default retry limit.
 
-When `allow_direct_work` is false, `/do` directs the human to `/task`; queued
-and system work remain available. This is a workflow constraint, not an
-authorization system.
+`WorkflowPolicy.allow_direct_work` is deprecated and ignored. It controlled
+the retired `/do` command; a typed `/do` and the conversation agent's `do`
+action now run as `/task`, options included. Profiles that still set it load
+unchanged, so remove it when convenient.
 
 `CapabilityPolicy` is a deny-only profile boundary. For example, a profile may
 deny landing authority while still allowing review publication:

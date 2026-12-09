@@ -26,22 +26,23 @@ def action(command, argument=""):
 
 
 class ConversationTests(unittest.TestCase):
-    def test_natural_work_enters_the_native_tracked_workflow_without_do(self):
+    def test_natural_work_enters_the_native_tracked_workflow(self):
         with TemporaryDirectory() as temp:
             runtime = _Runtime()
             runtime.respond = Mock(side_effect=[
-                action("do", "Improve README; retain installation steps."), "I am updating the README now.",
+                action("task", "Improve README; retain installation steps."), "I am updating the README now.",
             ])
             chat = _Chat()
             app = EnochApplication(load_identity(), Path(temp), chat, runtime=runtime)
             with patch.object(app, "_resolve_task_context_snapshot", return_value=TaskContextSnapshot(context="Agreed requirements")), \
-                 patch.object(app, "_start_direct_work_worker") as worker:
+                 patch.object(app, "_maybe_start_task_worker") as worker:
                 event = _event("把刚才讨论的 README 改一下", "implement")
                 app.handle_event(event)
                 app.handle_event(event)
-            worker.assert_called_once()
-            job = worker.call_args.args[0]
+            worker.assert_called()
+            (job,) = app.workflow.inspect().pending
             self.assertIn("retain installation", job.text)
+            self.assertEqual(job.trigger, "/task")
             self.assertEqual(job.context, "Agreed requirements")
             self.assertGreater(job.id, 0)
             # One action turn plus one reply turn; the duplicate event replays nothing.
@@ -141,9 +142,9 @@ class ConversationTests(unittest.TestCase):
                 runtime = _Runtime()
                 runtime.respond = Mock(return_value=action("do", "edit README"))
                 app = EnochApplication(load_identity(), Path(temp), chat, runtime=runtime)
-                with patch.object(app, "_do") as do:
+                with patch.object(app, "_task") as task:
                     app._natural("room-1", "edit README")
-                do.assert_not_called()
+                task.assert_not_called()
 
     def test_merge_uses_current_state_and_is_idempotent(self):
         with TemporaryDirectory() as temp:
@@ -216,10 +217,10 @@ class ConversationRecoveryTests(unittest.TestCase):
             self.assertNotIn(ACTION_START, result)
 
     def test_invalid_structures_never_become_actions(self):
-        for reply in (action("do") + action("restart"), action("/do"),
+        for reply in (action("task") + action("restart"), action("/task"),
                       "Quoted example: " + action("restart"),
-                      ACTION_START + '{"command":"do","argument":[]}' + ACTION_END,
-                      ACTION_START + '{"command":"do","argument":"x","shell":"rm"}' + ACTION_END):
+                      ACTION_START + '{"command":"task","argument":[]}' + ACTION_END,
+                      ACTION_START + '{"command":"task","argument":"x","shell":"rm"}' + ACTION_END):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 parse_action(reply)
 
@@ -326,12 +327,12 @@ class ReplyAfterQueuedWorkTests(unittest.TestCase):
             with self.subTest(final=final), TemporaryDirectory() as temp:
                 app, runtime, chat = self._app(temp, [action("task", "Fix the bug"), final])
                 with patch.object(app, "_task", return_value="Queued task #8.") as task, \
-                     patch.object(app, "_do") as do, patch.object(app, "_restart_from_chat") as restart, \
+                     patch.object(app, "_restart_from_chat") as restart, \
                      patch.object(app, "_maybe_start_task_worker"), \
                      patch("enoch.app.conversation_turns._record_system_event") as record:
                     app.handle_event(_event("Fix the bug", "discard"))
+                # The retired do action in the reply turn runs as task: discarded too.
                 task.assert_called_once()
-                do.assert_not_called()
                 restart.assert_not_called()
                 self.assertFalse(app._restart_after_reply)
                 delivered = chat.sent[-1][1]

@@ -136,11 +136,16 @@ class LifecycleHooks:
 
 @dataclass(frozen=True)
 class WorkflowPolicy:
-    """Profile-owned defaults for work submitted to the shared task queue."""
+    """Profile-owned defaults for work submitted to the shared task queue.
+
+    ``allow_direct_work`` is deprecated and ignored. It controlled the retired
+    ``/do`` command, which now runs as ``/task``. Profiles that still set it
+    load unchanged.
+    """
 
     timeout_seconds: int | None = None
     max_attempts: int | None = None
-    allow_direct_work: bool = True
+    allow_direct_work: bool = True  # Deprecated: accepted and ignored.
 
     def __post_init__(self) -> None:
         if self.timeout_seconds is not None and (
@@ -157,8 +162,6 @@ class WorkflowPolicy:
             raise ProfileError(
                 "Profile workflow max attempts must be between 1 and 100."
             )
-        if not isinstance(self.allow_direct_work, bool):
-            raise ProfileError("Profile workflow allow direct work must be boolean.")
 
     def task_options(self) -> dict[str, int]:
         options: dict[str, int] = {}

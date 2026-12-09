@@ -331,7 +331,8 @@ Human attention, last 7 days:
   on the task that published it (or an earlier attempt that task retried) or
   on the PR itself. The counted types:
   - `create`: the human created the task (a task `created` event whose actor
-    is the human: `/do`, `/task`, or a natural-language request);
+    is the human: `/task` (or the retired `/do`), or a natural-language
+    request);
   - `approve`: the task came from approving proposed work (`/evolve approve`,
     `/backlog promote`);
   - `retry`: `/task retry` (the retry task's `created` event, or `retrying`);
@@ -420,8 +421,8 @@ conversation log without a model call and labelled as data, not authorization.
 Runtime tool output never reaches that log. Durable facts live in long-term
 memory. Each rotation logs a `conversation_session_rotated` system event with
 the reason and sizes only. `/status` and `/session` show the session's
-generation, turn count, and last turn's input size. Task and direct-work
-sessions keep their own `<provider>:<chat id>:task:<id>` and `:do:<id>` keys.
+generation, turn count, and last turn's input size. Task sessions keep
+their own `<provider>:<chat id>:task:<id>` keys.
 
 While the daemon runs, it also checks quota once a minute and sends a warning
 to its configured owner conversation at 10%, 5%, and 1% remaining. Each warning
@@ -438,11 +439,17 @@ discard <task-id> force` permanently removes an inactive worktree, all of its
 uncommitted changes, and its local branch. Enoch refuses both operations while
 the worktree is still used by a queued, running, paused, or retrying task.
 
-The `/do` PR-maintenance shortcut requires a complete instruction with explicit
-PR references, such as `/do close PR #3` or
-`/do 保留 PR #1，关闭重复的 PR #2 和 #3`. Task numbers, issue numbers, quoted
+`/task` is the one work command: it starts right away when nothing else is
+running and otherwise waits its turn. The former `/do` command is retired; a
+typed `/do` and the conversation agent's `do` action still run as `/task`, with
+the same options (`--merge`, `--after`). Old task records created by `/do` load,
+display, and recover as before.
+
+The `/task` PR-maintenance shortcut requires a complete instruction with explicit
+PR references, such as `/task close PR #3` or
+`/task 保留 PR #1，关闭重复的 PR #2 和 #3`. Task numbers, issue numbers, quoted
 examples, and requests mixing PR maintenance with other work follow the normal
-task execution path. In Slack, the same commands use `.do` or `!do`.
+task execution path. In Slack, the same commands use `.task` or `!task`.
 
 ## Codex configuration
 

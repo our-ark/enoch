@@ -87,7 +87,7 @@ readable and are normalized when a legacy Git/GitHub task resumes.
 ## Daemon restarts
 
 A restart ends every worker the daemon owns, so `/update` and `/restart` never
-restart while a task is running or a direct worker is alive. `/update` still
+restart while a task is running. `/update` still
 checks out the new revision and runs doctor, then replies with one line such as
 `Updated to <rev>; will restart after task #N finishes.` and restarts as soon
 as the task queue is idle. Queued tasks wait for the restarted daemon. A bare
@@ -95,7 +95,7 @@ as the task queue is idle. Queued tasks wait for the restarted daemon. A bare
 `/restart force` restarts immediately, and `/restart cancel` drops a waiting
 restart and releases the queue. Automatic updates use the same deferral.
 `/status` shows the pending restart, its reason, and the tasks it is waiting for.
-New `/do` work is refused during the wait; `/task` can still queue work.
+`/task` can still queue work during the wait.
 
 Restart intent is atomically saved in private `restart.json` before admission
 is held or a restart is scheduled. It belongs to the requesting daemon epoch.

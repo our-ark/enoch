@@ -69,8 +69,10 @@ class PublicationTests(unittest.TestCase):
         return app, repository, runtime
 
     def run_task(self, app, text="Implement and create a PR"):
-        job = app.workflow.enqueue("room-1", text, mode="direct")
-        app._run_direct_task_job(job, session_key="publication-test")
+        app.workflow.enqueue("room-1", text)
+        job = app.workflow.start_next()
+        self.assertIsNotNone(job)
+        app._run_task_job(job)
         return app.workflow.find(job.id)
 
     def run_retry(self, app, job):

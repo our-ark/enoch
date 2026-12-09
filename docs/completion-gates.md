@@ -2,7 +2,7 @@
 
 An extension can keep a successful worker's task in `awaiting_completion` until
 child tasks and named evidence are ready. This durable nonterminal state releases
-the worker process but blocks unrelated queued/direct work. Declared children can
+the worker process but blocks unrelated queued work. Declared children can
 still run. Tasks without a gate retain the existing lifecycle.
 
 The base workflow API remains v4. Engines opt into `completion_gates` through

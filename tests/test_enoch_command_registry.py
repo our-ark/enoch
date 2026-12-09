@@ -13,6 +13,9 @@ from enoch.commands import (
     core_command,
     core_command_names,
     help_message,
+    reserved_command_names,
+    retired_command_target,
+    runtime_command_index,
     runtime_command_reference,
 )
 
@@ -52,6 +55,22 @@ class CoreCommandRegistryTests(unittest.TestCase):
                     f"No help found for /{name}.",
                     help_message(name),
                 )
+
+    def test_retired_do_is_hidden_but_reserved_and_runs_as_task(self) -> None:
+        self.assertIsNone(core_command("do"))
+        self.assertNotIn("do", core_command_names())
+        self.assertIn("No help found for /do.", help_message("do"))
+        # /doctor stays; only the retired /do command is gone.
+        for text in (help_message(), help_message("--all"), runtime_command_index(), runtime_command_reference()):
+            self.assertNotRegex(text, r"/do\b")
+            self.assertNotRegex(text, r"\bdo or task\b")
+        self.assertIn("do", reserved_command_names())
+        for name in ("do", "/do", "DO"):
+            with self.subTest(name=name):
+                self.assertEqual(retired_command_target(name), "task")
+        for name in ("task", "done", "doctor", ""):
+            with self.subTest(name=name):
+                self.assertIsNone(retired_command_target(name))
 
     def test_help_overview_prominently_explains_detailed_help(self) -> None:
         overview = help_message()
@@ -132,7 +151,6 @@ class ReadOnlyFormTests(unittest.TestCase):
         "update": ("auto",),
     }
     STATE_CHANGING = {
-        "do": ("", "Fix it"),
         "task": ("Fix the bug", "cancel 5", "retry 5", "resume all", "--after=3 Fix", "show 5 now"),
         "stop": ("",),
         "backlog": ("p1 later", "remove 3", "promote 3"),

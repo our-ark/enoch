@@ -231,7 +231,10 @@ class SafetyRulesReachEveryCallTests(_ConversationCase):
         ]
         self.assertEqual(len(examples), 2)
         self.assertEqual(parse_action(examples[0]), ConversationAction("task", "retry 12"))
-        self.assertEqual(parse_action(examples[1]).command, "do")
+        self.assertEqual(
+            parse_action(examples[1]),
+            ConversationAction("task", "Implement the feature with the agreed requirements."),
+        )
         # The instruction text as a whole is never itself a valid action.
         with self.assertRaises(ValueError):
             parse_action(instructions)
@@ -287,7 +290,7 @@ class CompactCommandIndexTests(unittest.TestCase):
             ("resume all paused tasks", "task", "resume <id|all>"),
             ("show task 7 details", "task", "show <id>"),
             ("queue this but don't merge it", "task", "--merge=auto|never"),
-            ("do this now and merge when ready", "do", "--merge=auto|never"),
+            ("do this now and merge when ready", "task", "--merge=auto|never"),
             ("merge PR 42", "pr", "merge"),
             ("stop waiting to merge that PR", "pr", "cancel"),
             ("turn PR auto-merge on", "pr", "auto-merge on|off"),

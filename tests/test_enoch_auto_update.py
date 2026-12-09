@@ -230,17 +230,6 @@ class IdleGateTests(_AutoUpdateTestCase):
         # A successful update sends nothing; the startup message reports it.
         self.assertEqual(self.texts(), [])
 
-    def test_live_direct_worker_blocks_the_update(self) -> None:
-        app = self.app()
-        app._pr("room-1", "merge 91")
-        worker = MagicMock()
-        worker.is_alive.return_value = True
-        app._direct_workers[7] = worker
-
-        app._maybe_run_auto_update()
-
-        self.update.assert_not_called()
-
     def test_pending_update_holds_new_tasks_until_it_runs(self) -> None:
         app = self.app()
         app._pr("room-1", "merge 91")

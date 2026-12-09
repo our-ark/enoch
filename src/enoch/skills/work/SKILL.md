@@ -34,7 +34,9 @@ When work is queued:
 2. Keep task execution non-blocking for the active chat conversation.
 3. Update one chat status message with queued, running, paused, completed,
    failed, elapsed time, latest update, and review URLs.
-4. Run queued work through the same authorized repository workflow as foreground `/do` work.
+4. Run queued work through the authorized repository workflow: isolated
+   worktree, validation, and publication. `/task` is the one work command; it
+   starts right away when the queue is idle.
 5. Promote backlog items only when the task queue is idle.
 6. Run cron checks in an independent scheduler rather than after chat polling.
    Claim due occurrences atomically and enqueue them at the front of the task

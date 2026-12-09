@@ -357,7 +357,8 @@ class CompactStartAndQueueTests(_AppTestCase):
         self.assertIsNone(pending.status_message_id)
         self.assertEqual(pending.context, CONTEXT)
 
-    def test_do_queued_behind_a_running_task_replies_with_one_short_line(self) -> None:
+    def test_typed_do_queues_like_task_with_one_short_line(self) -> None:
+        # The retired /do runs as /task: queued behind running work, one line.
         self.queue_and_begin("existing work")
 
         with patch.object(self.app, "_run_direct_work") as run_direct_work:
@@ -367,26 +368,6 @@ class CompactStartAndQueueTests(_AppTestCase):
         self.assertEqual(self.texts(), ["Queued #1.", "Queued #2."])
         self.assertEqual(self.chat.edits, [])
         self.assertFalse(any(CONTEXT in text for text in self.texts()))
-
-    def test_do_sends_only_the_start_line_and_records_it(self) -> None:
-        started: list[tuple[TaskJob, str]] = []
-
-        with patch.object(
-            self.app,
-            "_start_direct_work_worker",
-            side_effect=lambda job, *, session_key: started.append((job, session_key)),
-        ):
-            self.send("/do fix the bug\nwith a lot more detail")
-
-        self.assertEqual(self.texts(), ["▶️ #1 started: fix the bug"])
-        job, session_key = started[0]
-        self.assertEqual(task_queue_status(self.root).running.status_message_id, 1)
-
-        with patch.object(self.app, "_run_direct_work", return_value="Fixed it."):
-            self.app._run_direct_task_job(job, session_key=session_key)
-
-        self.assertEqual(self.texts(), ["▶️ #1 started: fix the bug", "✅ #1 completed\nFixed it."])
-        self.assertEqual(self.chat.edits, [])
 
     def test_task_run_sends_start_line_then_final_without_edits(self) -> None:
         job = self.queue_and_begin("add queued work " + "with many details " * 10)
