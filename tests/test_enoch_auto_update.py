@@ -21,7 +21,8 @@ from enoch.app.auto_update import (
     load_auto_update_state,
     mark_update_pending,
 )
-from enoch.app.core import CI_REPAIR_TRIGGER, EnochApplication, TaskContextSnapshot
+from enoch.app.core import EnochApplication, TaskContextSnapshot
+from enoch.app.reviews import CI_REPAIR_TRIGGER
 from enoch.backlog import add_backlog_item, next_backlog_item
 from enoch.commands import config_status, help_message
 from enoch.identity import load_identity

@@ -144,7 +144,6 @@ from enoch.prompt_append import (
     extract_edit_request,
     extract_memory_requests,
     extract_memory_updates,
-    extract_task_regression_signals,
     read_only_turn_prompt,
     startup_context_note,
 )
@@ -298,7 +297,6 @@ from enoch.app.presentation import (
     short_request as _short_request,
 )
 from enoch.state import StateCorruptionError
-from enoch.app.ci_repair import extract_ci_fix_results, record_ci_fix_result
 from enoch.app.merge_policy import (
     RequestOptionError,
     merge_policy_label,
@@ -306,7 +304,6 @@ from enoch.app.merge_policy import (
 )
 from enoch.app.pending_merges import PendingMergeController
 from enoch.app.reviews import (
-    CI_REPAIR_TRIGGER,
     ReviewsMixin,
     _allowed_conversation_id,
 )
@@ -330,6 +327,7 @@ from enoch.app.extensions import ExtensionsMixin
 from enoch.app.messaging import MessagingMixin
 from enoch.app.conversation_turns import ConversationTurnsMixin
 from enoch.app.worktree_commands import WorktreeCommandsMixin
+from enoch.app.task_signals import TaskSignalsMixin
 from enoch.app.reporting import (
     _format_evolve_candidate,
     _format_tasks_report,
@@ -429,6 +427,7 @@ class EnochApplication(
     MessagingMixin,
     ConversationTurnsMixin,
     WorktreeCommandsMixin,
+    TaskSignalsMixin,
 ):
     embedding_api_version = EMBEDDING_API_VERSION
 
@@ -2702,120 +2701,6 @@ class EnochApplication(
                 f"Next: /evolve approve {candidate.id}",
             ]
         )
-
-    def _capture_task_regression_signals(self, reply: str) -> str:
-        # Every task reply passes through here, so CI fix results are captured
-        # (and hidden from the visible reply) at the same point.
-        reply = self._capture_ci_fix_signals(reply)
-        result = extract_task_regression_signals(reply)
-        if result.signals:
-            _CURRENT_REGRESSION_SIGNALS.set(
-                (*_CURRENT_REGRESSION_SIGNALS.get(), *result.signals)
-            )
-        return result.visible_reply
-
-    def _capture_ci_fix_signals(self, reply: str) -> str:
-        """Record a CI fix task's reported result for the pending-merge watcher.
-
-        The watcher accepts a pushed head only when it is exactly the head this
-        task reported, so the result is stored against the running task id.
-        """
-
-        extraction = extract_ci_fix_results(reply)
-        task_id = _CURRENT_TASK_ID.get()
-        if extraction.results and task_id is not None:
-            try:
-                record_ci_fix_result(task_id, extraction.results[-1], self.root)
-            except (OSError, StateCorruptionError) as error:
-                _record_system_event(
-                    "ci_fix_result_record_failed",
-                    self.root,
-                    status="failed",
-                    details={"task_id": task_id, "error": str(error)},
-                )
-        return extraction.visible_reply if extraction.results else reply
-
-    def _queue_ci_fix_task(
-        self,
-        chat_id: ConversationId,
-        request: str,
-        idempotency_key: str,
-    ) -> int:
-        """Queue one automatic CI fix task at the front of the task queue."""
-
-        job = self.workflow.enqueue(
-            chat_id,
-            request,
-            mode="front",
-            source="task",
-            initiated_by="agent",
-            event_actor="system",
-            trigger=CI_REPAIR_TRIGGER,
-            idempotency_key=idempotency_key,
-            **self._profile_task_options(),
-        )
-        self._maybe_start_task_worker()
-        return job.id
-
-    def _task_status_for(self, task_id: int) -> str | None:
-        job = self.workflow.find(task_id)
-        return job.status if job is not None else None
-
-    def _watch_published_reviews(self, job: TaskJob) -> None:
-        """Watch CI on reviews a completed task published (never merged without a request).
-
-        Only reviews attributed to the task count: a review URL its result
-        merely mentions is never on ``job.review_urls``.
-        """
-
-        for url in self._published_reviews(job):
-            try:
-                self.pending_merges.watch_review(job.chat_id, url, job.id)
-            except Exception as error:  # noqa: BLE001 - watching must not fail the task
-                _record_system_event(
-                    "ci_watch_start_failed",
-                    self.root,
-                    status="failed",
-                    details={"task_id": job.id, "url": url, "error": str(error)},
-                )
-
-    def _apply_task_regression_signals(
-        self,
-        signals: tuple[TaskRegressionSignal, ...],
-        *,
-        current_task_id: int | None = None,
-        allow_resolution: bool = True,
-    ) -> None:
-        for signal in signals:
-            if signal.task_id == current_task_id:
-                continue
-            task = self.workflow.find(signal.task_id)
-            if task is None:
-                continue
-            if task.status == "completed":
-                task = self.workflow.regress(
-                    signal.task_id,
-                    result=signal.reason,
-                    event_actor="agent",
-                    trigger="agent-regression-signal",
-                )
-                if task is None:
-                    continue
-            elif task.status != "regressed":
-                continue
-            if not allow_resolution or not signal.resolution:
-                continue
-            related_task_id = signal.fix_task_id
-            if signal.resolution == "forward-fixed" and related_task_id is None:
-                related_task_id = current_task_id
-            self.workflow.resolve_regression(
-                signal.task_id,
-                signal.resolution,
-                result=signal.reason,
-                event_actor="agent",
-                trigger="agent-regression-signal",
-                related_task_id=related_task_id,
-            )
 
     def _run_task_job(self, job: TaskJob) -> None:
         self._run_action_job(

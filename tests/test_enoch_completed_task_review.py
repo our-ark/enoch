@@ -20,14 +20,13 @@ from unittest.mock import MagicMock, patch
 
 from enoch.app.auto_update import LandedReview
 from enoch.app.core import (
-    CI_REPAIR_TRIGGER,
     EnochApplication,
     TaskContextSnapshot,
 )
 from enoch.app.execution_context import CURRENT_TASK_ID, CURRENT_TASK_WORKER_ID
 from enoch.app.pending_merges import load_ci_watches, load_pending_merges
 from enoch.app.reporting import _format_task_list_item
-from enoch.app.reviews import _review_numbers_in_text
+from enoch.app.reviews import CI_REPAIR_TRIGGER, _review_numbers_in_text
 from enoch.identity import load_identity
 from enoch.providers.contracts import AgentRuntimeTimedOut
 from enoch.providers.forge import ForgeProviderError
