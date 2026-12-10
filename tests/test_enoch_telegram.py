@@ -180,6 +180,14 @@ class EnochTelegramTests(unittest.TestCase):
         )
         self._updates_memory_patch.start()
         self.addCleanup(self._updates_memory_patch.stop)
+        # Finished tasks record their direct action through
+        # enoch.app.activity.record_direct_action, which resolves
+        # ensure_long_term_memory there.
+        self._activity_memory_patch = patch(
+            "enoch.app.activity.ensure_long_term_memory", self.update_memory
+        )
+        self._activity_memory_patch.start()
+        self.addCleanup(self._activity_memory_patch.stop)
 
     def _queue_and_start(self, bot: EnochApplication, text: str, **update):
         """Send ``text`` (a /task, or a typed /do that runs as /task) and start it."""
@@ -1083,7 +1091,7 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertIn("still used by #8 [pending]", client.sent[0][1])
         remove_managed_task_worktree.assert_not_called()
 
-    @patch("enoch.app.core._record_system_event")
+    @patch("enoch.app.worktree_commands._record_system_event")
     @patch("enoch.app.worktree_commands._active_tasks_for_worktree", return_value=())
     @patch("enoch.app.worktree_commands.remove_managed_task_worktree")
     @patch("enoch.app.worktree_commands.task_worktree_state")
@@ -2144,8 +2152,7 @@ class EnochTelegramTests(unittest.TestCase):
                 client = FakeTelegramClient(allowed_chat_id=42)
                 client.command_prefix = prefix
                 bot = EnochApplication(load_identity(), Path(temp), client)
-                # A bare typed /do runs as /task, so it gets the /task hint.
-                _handle_update(bot, _message_update(chat_id=42, text="/do"))
+                _handle_update(bot, _message_update(chat_id=42, text="/task"))
                 self.assertIn(f"Use {prefix}task <request>", client.sent[-1][1])
                 for argument in ("", "cancel", "retry", "resume"):
                     self.assertIn(f"Use {prefix}task", bot._task(42, f"/task {argument}"))
@@ -5074,6 +5081,17 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertEqual(status.history[-1].context, "Use the earlier README scope decision.")
         self.assertIn("https://reviews.invalid/review-1", status.history[-1].result)
 
+    def test_bare_typed_do_gets_the_task_usage_hint(self) -> None:
+        for prefix in ("/", ".", "!"):
+            with self.subTest(prefix=prefix), TemporaryDirectory() as temp:
+                client = FakeTelegramClient(allowed_chat_id=42)
+                client.command_prefix = prefix
+                bot = EnochApplication(load_identity(), Path(temp), client)
+                # A bare typed /do runs as /task, so it gets the /task hint.
+                _handle_update(bot, _message_update(chat_id=42, text="/do"))
+                self.assertIn(f"Use {prefix}task <request>", client.sent[-1][1])
+                self.assertEqual(task_queue_status(Path(temp)).pending, ())
+
     @patch("enoch.app.core.run_immune_system")
     @patch(
         "enoch.app.core.act_in_session",
@@ -5216,7 +5234,7 @@ class EnochTelegramTests(unittest.TestCase):
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_typed_do_includes_replied_message_context(
+    def test_task_run_includes_replied_message_context(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5227,7 +5245,7 @@ class EnochTelegramTests(unittest.TestCase):
             bot = EnochApplication(load_identity(), root, client)
 
             job = self._queue_and_start(
-                bot, "/do handle this", reply_text="Original bug report details."
+                bot, "/task handle this", reply_text="Original bug report details."
             )
             with patch.object(bot, "_run_direct_work", return_value="Done.") as run_direct_work:
                 bot._run_task_job(job)
@@ -5261,7 +5279,7 @@ class EnochTelegramTests(unittest.TestCase):
 
     @patch("enoch.app.core.ensure_long_term_memory")
     @patch("enoch.app.core.log_conversation_turn")
-    def test_typed_do_queues_behind_existing_work_like_task(
+    def test_typed_task_queues_behind_existing_work(
         self,
         _log_conversation_turn: MagicMock,
         _update_memory: MagicMock,
@@ -5280,7 +5298,7 @@ class EnochTelegramTests(unittest.TestCase):
             already_queued = enqueue_task(42, "already queued work", root)
 
             with patch.object(bot, "_run_direct_work") as run_direct_work:
-                _handle_update(bot, _message_update(update_id=2, chat_id=42, text="/do new work"))
+                _handle_update(bot, _message_update(update_id=2, chat_id=42, text="/task new work"))
             status = task_queue_status(root)
 
         run_direct_work.assert_not_called()

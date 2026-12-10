@@ -37,6 +37,10 @@ class ValidationRepairTests(unittest.TestCase):
             p = patch('enoch.app.core.' + name)
             p.start()
             self.addCleanup(p.stop)
+        # Finished tasks record their direct action through activity's copy.
+        p = patch('enoch.app.activity.ensure_long_term_memory')
+        p.start()
+        self.addCleanup(p.stop)
 
     def application(self, root):
         repository = BranchlessRepositoryFixture()

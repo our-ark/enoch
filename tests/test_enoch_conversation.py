@@ -140,7 +140,7 @@ class ConversationTests(unittest.TestCase):
                 chat.name = "test-chat"
                 chat.allowed_conversation_id = allowed
                 runtime = _Runtime()
-                runtime.respond = Mock(return_value=action("do", "edit README"))
+                runtime.respond = Mock(return_value=action("task", "edit README"))
                 app = EnochApplication(load_identity(), Path(temp), chat, runtime=runtime)
                 with patch.object(app, "_task") as task:
                     app._natural("room-1", "edit README")
@@ -321,7 +321,7 @@ class ReplyAfterQueuedWorkTests(unittest.TestCase):
 
     def test_action_in_the_reply_turn_is_discarded_and_recorded(self):
         for final, expected_prose in (
-            ("Here is the answer.\n" + action("do", "Something else"), "Here is the answer."),
+            ("Here is the answer.\n" + action("task", "Something else"), "Here is the answer."),
             (action("restart"), ""),
         ):
             with self.subTest(final=final), TemporaryDirectory() as temp:
@@ -331,7 +331,7 @@ class ReplyAfterQueuedWorkTests(unittest.TestCase):
                      patch.object(app, "_maybe_start_task_worker"), \
                      patch("enoch.app.conversation_turns._record_system_event") as record:
                     app.handle_event(_event("Fix the bug", "discard"))
-                # The retired do action in the reply turn runs as task: discarded too.
+                # A task without --after in the reply turn is discarded too.
                 task.assert_called_once()
                 restart.assert_not_called()
                 self.assertFalse(app._restart_after_reply)

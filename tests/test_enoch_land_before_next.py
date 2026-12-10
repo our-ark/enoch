@@ -495,7 +495,7 @@ class LandBeforeNextTests(unittest.TestCase):
 
     # Overrides from typed commands ----------------------------------------
 
-    def test_typed_task_and_do_carry_the_override(self) -> None:
+    def test_typed_task_carries_the_override(self) -> None:
         app = self._app(self._pending_forge())
 
         app._task("room-1", "/task --merge=never build it")
@@ -505,9 +505,9 @@ class LandBeforeNextTests(unittest.TestCase):
             ("build it", "never"), ("build more", ""),
         ])
 
-        # A typed /do runs as /task, override included.
+        # Typed in the chat, the override arrives the same way.
         app.handle_event(
-            ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="/do --merge=auto ship it")
+            ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="/task --merge=auto ship it")
         )
         pending = task_queue_status(self.root).pending
         self.assertEqual((pending[-1].text, pending[-1].merge_policy, pending[-1].trigger), ("ship it", "auto", "/task"))
@@ -538,7 +538,7 @@ class LandBeforeNextTests(unittest.TestCase):
         self.assertIn("Unknown request option --automerge", reply)
         self.assertIn("Nothing was queued.", reply)
         app.handle_event(
-            ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="/do --merge=sometimes x")
+            ChatEvent(cursor="1", conversation_id="room-1", message_id="1", text="/task --merge=sometimes x")
         )
         self.assertIn("--merge must be one of: auto, never. Nothing was queued.", app.client.sent[-1][1])
         self.assertEqual(task_queue_status(self.root).pending, ())
@@ -692,7 +692,10 @@ class LandBeforeNextTests(unittest.TestCase):
         forge.inspect.side_effect = RuntimeError("forge unavailable")
         enqueue_task("room-1", "next feature", self.root)
 
-        with patch("enoch.app.core._record_system_event"):
+        # Released holds record the review outcome through task_dependencies' copy.
+        with patch("enoch.app.core._record_system_event") as events, patch(
+            "enoch.app.task_dependencies._record_system_event", events
+        ):
             app.pending_merges.tick()
             self.assertIsNotNone(app._land_hold())
             self.now = START + app.pending_merges.max_wait + timedelta(minutes=1)

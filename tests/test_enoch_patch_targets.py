@@ -4,9 +4,18 @@ patch("enoch.app.<module>.<Name>") replaces <Name> in that module's namespace
 only. Targets whose module or name is gone already fail with an error. The
 silent case is a module that still imports or defines <Name> after the code
 using it has moved elsewhere: the patch succeeds but changes nothing, so the
-test keeps passing without testing what it claims. This guard fails when
-<Name> is never referenced in the target module beyond its own import or
-definition.
+test keeps passing without testing what it claims. The guard has two halves.
+
+The static half below fails when <Name> is never referenced in the target
+module beyond its own import or definition.
+
+The runtime half, tests/patch_guard.py, covers names that the target module
+still uses while the code under test calls another module's copy, such as
+_record_system_event, which about ten enoch.app modules import. While a
+function is patched on one enoch.app module, the other enoch.app copies of
+that function are tripwires, and the patch fails the test if any of them runs.
+tests/__init__.py installs it for the whole suite. It works at runtime because
+only the code that actually runs shows which module a test goes through.
 """
 
 from __future__ import annotations
@@ -16,7 +25,12 @@ from collections.abc import Callable, Iterable
 from importlib.util import find_spec
 from pathlib import Path
 import re
+import sys
+import types
 import unittest
+from unittest.mock import patch
+
+from tests import patch_guard
 
 
 TESTS = Path(__file__).resolve().parent
@@ -216,6 +230,112 @@ class PatchTargetGuardTests(unittest.TestCase):
             [where for where, _, _ in stale_patch_targets([("test_x.py", test)], sources.get, allowed)],
             ["test_x.py:6", "test_x.py:10", "test_x.py:11"],
         )
+
+
+def _fake_module(name: str, helper: Callable[[str], str]) -> types.ModuleType:
+    """A module that imported ``helper`` and calls its own copy from run()."""
+
+    module = types.ModuleType(name)
+    module.__file__ = name.rsplit(".", 1)[-1] + ".py"
+    module.helper = helper
+    source = f"def run():\n    return helper({module.__file__!r})\n"
+    exec(compile(source, module.__file__, "exec"), module.__dict__)
+    return module
+
+
+class RuntimePatchGuardTests(unittest.TestCase):
+    """The runtime half, on fake modules shaped like a split of enoch.app.core."""
+
+    def setUp(self) -> None:
+        self.assertTrue(
+            patch_guard.installed(),
+            "tests/__init__.py must install tests.patch_guard; run discovery with '-t .'",
+        )
+
+        def helper(caller: str) -> str:
+            return f"real helper for {caller}"
+
+        self.helper = helper
+        # One shared helper imported into two app modules, like
+        # _record_system_event in core and board, plus a module outside
+        # enoch.app that the guard does not watch.
+        self.core = _fake_module("enoch.app.guard_fake_core", helper)
+        self.board = _fake_module("enoch.app.guard_fake_board", helper)
+        self.outside = _fake_module("enoch.guard_fake_outside", helper)
+        for module in (self.core, self.board, self.outside):
+            sys.modules[module.__name__] = module
+            self.addCleanup(sys.modules.pop, module.__name__, None)
+
+    def assert_originals_restored(self) -> None:
+        for module in (self.core, self.board, self.outside):
+            self.assertIs(module.helper, self.helper, module.__name__)
+
+    def test_patch_fails_when_the_code_runs_another_modules_copy(self) -> None:
+        with self.assertRaises(patch_guard.PatchMissedCalls) as caught:
+            with patch("enoch.app.guard_fake_core.helper") as helper:
+                self.assertEqual(self.board.run(), "real helper for guard_fake_board.py")
+                # The vacuous check this guard exists for: it passes.
+                helper.assert_not_called()
+
+        self.assertEqual(
+            str(caught.exception).splitlines(),
+            [
+                "patch('enoch.app.guard_fake_core.helper') did not intercept calls made "
+                "through other modules' copies of the same function:",
+                "  enoch.app.guard_fake_board.helper, called from run (guard_fake_board.py:2)",
+                "Patch the copy in each module whose code makes the call, for example "
+                "with the same mock.",
+            ],
+        )
+        self.assert_originals_restored()
+
+    def test_reached_mock_still_fails_when_another_call_escapes(self) -> None:
+        with self.assertRaises(patch_guard.PatchMissedCalls):
+            with patch("enoch.app.guard_fake_core.helper") as helper:
+                self.core.run()
+                self.board.run()
+                self.board.run()
+                helper.assert_called_once_with("guard_fake_core.py")
+        self.assert_originals_restored()
+
+    def test_patching_every_copy_on_the_path_passes(self) -> None:
+        with patch("enoch.app.guard_fake_core.helper") as helper, patch(
+            "enoch.app.guard_fake_board.helper", helper
+        ):
+            self.board.run()
+            self.core.run()
+
+        self.assertEqual(
+            [call.args for call in helper.call_args_list],
+            [("guard_fake_board.py",), ("guard_fake_core.py",)],
+        )
+        self.assert_originals_restored()
+
+    def test_copies_outside_enoch_app_and_unreached_copies_pass(self) -> None:
+        with patch("enoch.app.guard_fake_core.helper") as helper:
+            self.assertEqual(self.outside.run(), "real helper for guard_fake_outside.py")
+            self.core.run()
+        helper.assert_called_once_with("guard_fake_core.py")
+        with patch("enoch.guard_fake_outside.helper"):
+            self.board.run()
+        self.assert_originals_restored()
+
+    def test_report_keeps_the_tests_own_exception_as_context(self) -> None:
+        with self.assertRaises(patch_guard.PatchMissedCalls) as caught:
+            with patch("enoch.app.guard_fake_core.helper"):
+                self.board.run()
+                raise ValueError("the test's own failure")
+        self.assertIsInstance(caught.exception.__context__, ValueError)
+        self.assert_originals_restored()
+
+    def test_originals_return_when_patches_stop_out_of_order(self) -> None:
+        on_core = patch("enoch.app.guard_fake_core.helper")
+        on_board = patch("enoch.app.guard_fake_board.helper")
+        on_core.start()
+        on_board.start()
+        on_core.stop()
+        on_board.stop()
+        self.assert_originals_restored()
 
 
 if __name__ == "__main__":
