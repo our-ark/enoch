@@ -571,11 +571,11 @@ class AppDependencyTests(unittest.TestCase):
         self.assertTrue(result.stop and result.then_reply)
         self.assertIn("Starts after #1 completed and its PR landed.", self._sent()[-1])
 
-        # A series may start with the retired do action; it runs as task, and
-        # its receipt names the task too.
+        # A series may also start with the agent's task action; its receipt
+        # names the task too.
         cancel_task(1, self.root)
         cancel_task(2, self.root)
-        started = self.app._execute_conversation_action(event, ConversationAction("do", "step one"), 1)
+        started = self.app._execute_conversation_action(event, ConversationAction("task", "step one"), 1)
         self.assertEqual(started.text, "Queued #3.")
         self.assertTrue(started.stop and started.then_reply)
         self.assertTrue(
@@ -592,9 +592,9 @@ class AppDependencyTests(unittest.TestCase):
         reply = self.app._task("room-1", f"/task --after={failed.id} step two")
         self.assertIn(f"#{failed.id} failed", reply)
         self.assertIn("Nothing was queued.", reply)
-        # A typed /do runs as /task, so its --after is checked the same way.
+        # Typed in the chat, --after is checked the same way.
         self.app.handle_event(
-            ChatEvent(cursor="2", conversation_id="room-1", message_id="2", text=f"/do --after={failed.id} step two")
+            ChatEvent(cursor="2", conversation_id="room-1", message_id="2", text=f"/task --after={failed.id} step two")
         )
         self.assertIn(f"#{failed.id} failed", self._sent()[-1])
         self.assertIn("Nothing was queued.", self._sent()[-1])

@@ -448,6 +448,8 @@ class ApplicationUsageTests(unittest.TestCase):
             "enoch.app.updates.log_system_event",
             "enoch.app.activity.log_system_event",
             "enoch.app.core.ensure_long_term_memory",
+            # Finished work turns record their direct action through activity's copy.
+            "enoch.app.activity.ensure_long_term_memory",
         ):
             patcher = patch(target)
             patcher.start()

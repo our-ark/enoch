@@ -357,12 +357,11 @@ class CompactStartAndQueueTests(_AppTestCase):
         self.assertIsNone(pending.status_message_id)
         self.assertEqual(pending.context, CONTEXT)
 
-    def test_typed_do_queues_like_task_with_one_short_line(self) -> None:
-        # The retired /do runs as /task: queued behind running work, one line.
+    def test_task_queues_behind_running_work_with_one_short_line(self) -> None:
         self.queue_and_begin("existing work")
 
         with patch.object(self.app, "_run_direct_work") as run_direct_work:
-            self.send("/do new work")
+            self.send("/task new work")
 
         run_direct_work.assert_not_called()
         self.assertEqual(self.texts(), ["Queued #1.", "Queued #2."])

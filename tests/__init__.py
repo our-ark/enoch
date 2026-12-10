@@ -52,3 +52,9 @@ def _run_with_clean_resident_state(
 unittest.TestCase.run = _run_with_clean_resident_state
 
 atexit.register(shutil.rmtree, STATE_HOME, ignore_errors=True)
+
+# A patch on one enoch.app module's copy of a shared function fails the test
+# when the function runs through another module's unpatched copy.
+from tests import patch_guard  # noqa: E402
+
+patch_guard.install()

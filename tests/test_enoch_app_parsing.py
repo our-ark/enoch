@@ -43,6 +43,8 @@ class ForgeMaintenanceParsingTests(unittest.TestCase):
                     patch.object(app.review, 'close_review') as close_review,
                     patch('enoch.app.core.log_conversation_turn'),
                     patch('enoch.app.core.ensure_long_term_memory'),
+                    # The finished task records its direct action through activity's copy.
+                    patch('enoch.app.activity.ensure_long_term_memory'),
                 ):
                     app.handle_event(ChatEvent(1, 'room-1', '/task ' + FAILED_ENOSH_REQUEST, 'message-1'))
                     job = app.workflow.start_next()

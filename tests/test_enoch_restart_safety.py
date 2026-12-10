@@ -322,14 +322,14 @@ class DurableRestartApplicationTests(_AppTestCase):
         self.assertIn("Restart: scheduled", self.send("/status"))
         self.assertEqual(self.request()["phase"], "scheduled")
 
-    def test_typed_do_queues_during_restart_like_task(self) -> None:
-        # The retired /do runs as /task: it queues for after the restart.
+    def test_typed_task_queues_during_restart(self) -> None:
+        # A task typed while a restart waits queues for after the restart.
         self.queue("running")
         self.start_running()
         self.send("/restart")
         self.assertEqual(self.request()["phase"], "waiting")
 
-        self.send("/do new work")
+        self.send("/task new work")
 
         pending = task_queue_status(self.root).pending
         self.assertEqual([(job.text, job.trigger) for job in pending], [("new work", "/task")])
