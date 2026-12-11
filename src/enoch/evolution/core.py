@@ -24,6 +24,7 @@ from enoch.evolution.curation import (
     sanitize_curation_text,
 )
 from enoch.evolution.evidence import (
+    DroppedCandidateDraft,
     EvidenceCandidateDraft,
     EvidenceScanResult,
     EvidenceSettings,
@@ -31,6 +32,7 @@ from enoch.evolution.evidence import (
     load_evidence,
     load_evidence_settings,
     pending_evidence_counts,
+    record_evidence_synthesis,
     synthesize_evidence_candidates,
     unlinked_evidence,
 )
@@ -47,7 +49,8 @@ from enoch.state import StateCorruptionError, file_transaction, load_json_object
 
 
 SCHEMA_VERSION = 2
-CANDIDATE_SCHEMA_VERSION = 8
+# 9 added body_revision; candidates stored before it load with it empty.
+CANDIDATE_SCHEMA_VERSION = 9
 MODE_DISABLED = "disabled"
 MODE_CO_EVOLVE = "co-evolve"
 MODE_AUTO_EVOLVE = "auto-evolve"
@@ -108,6 +111,19 @@ class EvolveCandidate:
     base_score: int | None = None
     evidence_ids: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
+    # Authoritative main commit of Enoch's body when the candidate was
+    # written; empty when unknown. Unlike source_revision, which is the
+    # external source revision of a learning candidate, this is Enoch's own
+    # code the candidate describes, so it may be obsolete if that changed.
+    body_revision: str = ""
+
+
+@dataclass(frozen=True)
+class EvidenceCandidateCreation:
+    """New evidence candidates and the drafts validation dropped."""
+
+    created: tuple[EvolveCandidate, ...] = ()
+    dropped: tuple[DroppedCandidateDraft, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -134,6 +150,7 @@ class EvolveProposal:
     scheduled_brainstorm_error: str = ""
     evidence_scan_results: tuple[EvidenceScanResult, ...] = ()
     evidence_candidates_added: int = 0
+    evidence_candidates_dropped: int = 0
     evidence_synthesis_error: str = ""
 
 
@@ -445,11 +462,14 @@ def propose_evolve(
     mission: str = "",
     curation_limit: int = DEFAULT_CURATION_LIMIT,
     authoritative_repository: str = "",
+    body_revision: str = "",
 ) -> EvolveProposal:
     """Curate the candidate pool; nothing is approved, queued or removed.
 
     ``authoritative_repository`` (``owner/name``) lets completion evidence
     treat tasks whose reviews landed there as authoritative body changes.
+    ``body_revision`` is the authoritative main commit now, so the curator
+    can tell which candidates were written against older code.
     """
     report = evolve_report(root)
     candidates = tuple(
@@ -486,6 +506,7 @@ def propose_evolve(
                         candidates=snapshots,
                         completion_evidence=completion_evidence,
                         generator=curator,
+                        current_body_revision=body_revision,
                     )
                 except (OSError, RuntimeError, TimeoutError, ValueError) as curation_error:
                     reason = clean_text(str(curation_error)) or curation_error.__class__.__name__
@@ -548,6 +569,7 @@ def _candidate_curation_snapshot(candidate: EvolveCandidate) -> dict[str, object
             "source_theme": candidate.source_theme,
             "source_context_hash": candidate.source_context_hash,
             "source_created_at": candidate.source_created_at,
+            "body_revision": candidate.body_revision,
         },
     }
 
@@ -622,7 +644,10 @@ def create_brainstorm_candidates(
     theme: str,
     context_hash: str,
     created_at: str = "",
+    body_revision: str = "",
 ) -> BrainstormCreation:
+    """Store new brainstorm drafts; ``body_revision`` is main at this moment."""
+
     normalized_theme = clean_text(theme)
     normalized_context_hash = clean_text(context_hash).lower()
     if not normalized_theme:
@@ -683,6 +708,7 @@ def create_brainstorm_candidates(
                 source_context_hash=normalized_context_hash,
                 source_created_at=source_created_at,
                 score=16,
+                body_revision=clean_text(body_revision),
             )
             stored[candidate.id] = candidate
             stored_by_change[change_fingerprint] = candidate.id
@@ -762,15 +788,24 @@ def synthesize_evolve_candidates_from_evidence(
     mission: str,
     generator: CurationGenerator,
     limit: int = 5,
-) -> tuple[EvolveCandidate, ...]:
+    body_revision: str = "",
+) -> EvidenceCandidateCreation:
+    """Turn unlinked evidence into candidates written against ``body_revision``.
+
+    ``body_revision`` is the authoritative main commit at this moment. A
+    draft that fails validation is dropped and its evidence stays unlinked;
+    the other drafts are kept. Every synthesis with a well-formed response is
+    appended to the synthesis journal with its dropped drafts and reasons. A
+    response that is not a JSON array raises EvidenceError and changes nothing.
+    """
     state = load_evolve_state(root)
     if state.mode == MODE_DISABLED:
-        return ()
+        return EvidenceCandidateCreation()
     signals = unlinked_evidence(root)
     if not signals:
-        return ()
+        return EvidenceCandidateCreation()
     stored = _load_all_evolve_candidates(root)
-    drafts = synthesize_evidence_candidates(
+    synthesis = synthesize_evidence_candidates(
         signals,
         mission=mission,
         theme=state.theme,
@@ -778,32 +813,46 @@ def synthesize_evolve_candidates_from_evidence(
         generator=generator,
         limit=limit,
     )
-    if not drafts:
-        return ()
+    revision = clean_text(body_revision)
     existing = {candidate.id: candidate for candidate in stored}
     created: list[EvolveCandidate] = []
-    for draft in drafts:
+    recovered: list[str] = []
+    for draft in synthesis.drafts:
         if draft.id in existing:
             # Recover cleanly if a previous process wrote the candidate but
             # stopped before appending the evidence linkage update.
             link_evidence(draft.evidence_ids, draft.id, root)
+            recovered.append(draft.id)
             continue
-        candidate = _candidate_from_evidence_draft(draft, root)
+        candidate = _candidate_from_evidence_draft(draft, root, body_revision=revision)
         existing[candidate.id] = candidate
         created.append(candidate)
-    if not created:
-        return ()
-    ranked = rank_evolve_candidates(existing.values(), theme=state.theme)
-    _write_evolve_candidates(ranked, root)
-    for candidate in created:
-        link_evidence(candidate.evidence_ids, candidate.id, root)
+    ranked: tuple[EvolveCandidate, ...] = ()
+    if created:
+        ranked = rank_evolve_candidates(existing.values(), theme=state.theme)
+        _write_evolve_candidates(ranked, root)
+        for candidate in created:
+            link_evidence(candidate.evidence_ids, candidate.id, root)
+    record_evidence_synthesis(
+        root,
+        evidence_ids=tuple(signal.id for signal in signals),
+        candidate_ids=tuple(candidate.id for candidate in created),
+        existing_candidate_ids=tuple(recovered),
+        dropped=synthesis.dropped,
+        body_revision=revision,
+    )
     created_ids = {candidate.id for candidate in created}
-    return tuple(candidate for candidate in ranked if candidate.id in created_ids)
+    return EvidenceCandidateCreation(
+        created=tuple(candidate for candidate in ranked if candidate.id in created_ids),
+        dropped=synthesis.dropped,
+    )
 
 
 def _candidate_from_evidence_draft(
     draft: EvidenceCandidateDraft,
     root: Path | None,
+    *,
+    body_revision: str = "",
 ) -> EvolveCandidate:
     task_events = load_task_events(root)
     event_task_ids = {
@@ -848,6 +897,7 @@ def _candidate_from_evidence_draft(
         score=draft.score,
         evidence_ids=draft.evidence_ids,
         evidence_refs=draft.evidence_refs,
+        body_revision=body_revision,
     )
 
 
@@ -1110,6 +1160,7 @@ def _candidate_to_json(candidate: EvolveCandidate) -> dict[str, object]:
         "source_created_at": candidate.source_created_at,
         "evidence_ids": list(candidate.evidence_ids),
         "evidence_refs": list(candidate.evidence_refs),
+        "body_revision": candidate.body_revision,
         "status": candidate.status if candidate.status in CANDIDATE_STATUSES else "candidate",
         "score": int(candidate.score),
         "base_score": (
@@ -1206,6 +1257,8 @@ def _candidate_from_json(raw: dict[str, object]) -> EvolveCandidate | None:
         base_score=_int(raw.get("base_score"), default=score),
         evidence_ids=_string_tuple(raw.get("evidence_ids")),
         evidence_refs=_string_tuple(raw.get("evidence_refs")),
+        # Absent before schema 9: the revision is unknown, never guessed.
+        body_revision=clean_text(str(raw.get("body_revision") or "")),
     )
 
 

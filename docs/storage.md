@@ -57,7 +57,8 @@ directly for CLI entry points.
 New logs and append-only task, semantic evidence, evidence-scan, evolution,
 curation, compatibility experience, and learning records are written below
 `.enoch/artifacts/`. Semantic evolution evidence lives in
-`evidence.jsonl`, while cursor/audit records live in `evidence_scans.jsonl`.
+`evidence.jsonl`, while cursor/audit records live in `evidence_scans.jsonl`
+and evidence-to-candidate synthesis records in `evidence_syntheses.jsonl`.
 Readers also load
 the corresponding pre-boundary files from `.enoch/`, with legacy records
 ordered before new records. Legacy files are not moved or deleted.

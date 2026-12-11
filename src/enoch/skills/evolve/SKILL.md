@@ -94,6 +94,7 @@ Evidence is append-only in:
 
 - `.enoch/artifacts/evidence.jsonl`
 - `.enoch/artifacts/evidence_scans.jsonl`
+- `.enoch/artifacts/evidence_syntheses.jsonl` (evidence-to-candidate syntheses)
 
 An evidence item contains:
 
@@ -133,6 +134,15 @@ candidates. It may return an empty array. Every returned candidate must:
 - provide rationale, proposed change, benefit, risk, and test plan; and
 - pass protected-scope and dangerous-action validation.
 
+Each returned candidate is checked on its own. One that breaks a rule is
+dropped: nothing is written for it and its evidence stays unlinked for a later
+synthesis. The valid candidates are kept. Each synthesis with a valid JSON array
+is appended to `.enoch/artifacts/evidence_syntheses.jsonl` with the evidence it
+saw, the candidates it created, and every dropped item with its reason.
+`/evolve propose` reports how many were dropped. A response that is not a JSON
+array fails as a whole and changes nothing. Evidence scans are different: they
+stay all-or-nothing, because their cursors depend on it.
+
 Candidate records preserve `evidence_ids` and original `evidence_refs`.
 Feedback/experience candidates from the retired hardcoded pathways are retained
 for audit but removed from the actionable pool when they lack evidence IDs.
@@ -140,6 +150,18 @@ for audit but removed from the actionable pool when they lack evidence IDs.
 The other two pathways create structured candidates directly: learning from
 applicable immutable skill assessments and brainstorming from one dedicated
 bounded generation pass.
+
+### Body revision
+
+Feedback, experience, and brainstorming candidates record `body_revision`: the
+authoritative main commit of Enoch's body when the candidate was written. It is
+read from the repository provider's cached authoritative base, without a fetch.
+Candidates never expire, so this tells a reader which code a candidate
+describes. It is not `source_revision`, which is the external source revision
+of a learning candidate. Candidates written before the field existed, and any
+candidate whose revision could not be read, have it empty, shown as `unknown`;
+it is never backfilled. `/evolve candidates` shows its first 12 characters, and
+approval copies the full value into the task request and context.
 
 ### Brainstorming
 
@@ -184,6 +206,21 @@ revision. This applies to any task, whether or not it came from a candidate,
 because ordinary work can resolve a candidate. PRs that landed before this rule
 existed count too when their outcome was recorded. Open, unmerged, partial,
 failed, cancelled, and regressed work never gets the label.
+
+The curator also sees each candidate's `body_revision` and the current main
+commit. A candidate written against an older or unknown revision may be
+obsolete if the code it cites changed since. The curator may only suggest its
+removal; removing it stays a human decision.
+
+The recommendation and each remove suggestion are checked on their own, with
+the same rules. An invalid one is dropped and recorded with its reason in the
+curation's `dropped_items`; the valid ones are kept. If the recommendation is
+invalid, the valid remove suggestions stand with no recommendation. A remove
+suggestion for the recommended candidate is dropped and the recommendation
+kept. `/evolve propose` lists the dropped items, and a dropped suggestion
+cannot back `/evolve remove`. Only a response that is not a JSON object with
+exactly the expected keys and a `remove_suggestions` array fails as a whole;
+then the deterministic fallback is used.
 
 Curations are appended to `.enoch/evolve_curations.jsonl`. Candidates are
 stored in `.enoch/evolve_candidates.json`, and proposal, decision, and handoff

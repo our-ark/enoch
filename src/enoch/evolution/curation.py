@@ -14,7 +14,8 @@ from enoch.tasks.events import TaskEvent, load_recent_task_outcomes
 from enoch.tasks.queue import landed_task_reviews
 
 
-SCHEMA_VERSION = 3
+# 4 added dropped_items; older records load with none.
+SCHEMA_VERSION = 4
 DEFAULT_CURATION_LIMIT = 24
 DEFAULT_COMPLETION_EVIDENCE_LIMIT = 12
 REMOVE_CLASSIFICATIONS = {
@@ -97,6 +98,23 @@ class RemoveSuggestion:
 
 
 @dataclass(frozen=True)
+class DroppedCurationItem:
+    """A curator recommendation or remove suggestion that was not accepted.
+
+    Kept for audit only. A dropped remove suggestion is never offered to the
+    human, and ``/evolve remove`` cannot cite it.
+    """
+
+    # "recommendation" or "remove-suggestion".
+    kind: str
+    reason: str
+    candidate_id: str = ""
+    classification: str = ""
+    # Position in remove_suggestions; None for the recommendation.
+    index: int | None = None
+
+
+@dataclass(frozen=True)
 class SemanticCuration:
     id: str
     created_at: str
@@ -106,6 +124,7 @@ class SemanticCuration:
     recommendation: CandidateRecommendation | None = None
     remove_suggestions: tuple[RemoveSuggestion, ...] = ()
     fallback_reason: str = ""
+    dropped_items: tuple[DroppedCurationItem, ...] = ()
 
 
 def curation_index_path(root: Path | None = None) -> Path:
@@ -117,10 +136,12 @@ def semantic_curation_prompt(
     theme: str,
     candidates: Iterable[Mapping[str, object]],
     completion_evidence: Iterable[Mapping[str, object]] = (),
+    current_body_revision: str = "",
 ) -> str:
     payload = {
         "mission": sanitize_curation_text(mission, limit=2000),
         "evolution_theme": sanitize_curation_text(theme, limit=500),
+        "current_body_revision": _prompt_revision(current_body_revision),
         "candidates": [_prompt_candidate(item) for item in candidates],
         "recent_completed_work": [
             _prompt_completion_evidence(item) for item in completion_evidence
@@ -152,6 +173,8 @@ def semantic_curation_prompt(
             "A completed worker task or open/unmerged PR is not authoritative evidence that a body change is resolved.",
             "Body-change resolution requires evidence labelled authoritative-body; task-completion evidence only supports genuinely non-body work.",
             "Failed, cancelled, regressed, partial, or unpromoted body work must not support already-resolved or superseded.",
+            "provenance.body_revision is the main commit of Enoch's body a candidate was written against (unknown: written before this was recorded); current_body_revision is main now.",
+            "A candidate written against an older or unknown revision may be obsolete if the code it cites changed since; you may only suggest its removal.",
             f"Required response schema: {json.dumps(schema, sort_keys=True)}",
             f"Curation input: {json.dumps(payload, sort_keys=True)}",
         ]
@@ -165,13 +188,30 @@ def curate_candidates(
     candidates: Iterable[Mapping[str, object]],
     completion_evidence: Iterable[Mapping[str, object]] = (),
     generator: CurationGenerator,
+    current_body_revision: str = "",
 ) -> SemanticCuration:
+    """Accept each valid item of the curator's response on its own.
+
+    A response that is not a JSON object with exactly the expected keys and
+    a remove_suggestions array raises CurationError. Otherwise an invalid
+    recommendation or remove suggestion is dropped and recorded with its
+    reason in ``dropped_items``, and the valid ones are kept. A remove
+    suggestion for the recommended candidate is dropped the same way.
+    """
     snapshots = tuple(candidates)
     evidence = tuple(completion_evidence)
     candidate_ids = tuple(clean_text(str(item.get("id") or "")) for item in snapshots)
     known = {candidate_id: item for candidate_id, item in zip(candidate_ids, snapshots) if candidate_id}
     known_evidence = _known_evidence(evidence)
-    response = generator(semantic_curation_prompt(mission, theme, snapshots, evidence))
+    response = generator(
+        semantic_curation_prompt(
+            mission,
+            theme,
+            snapshots,
+            evidence,
+            current_body_revision=current_body_revision,
+        )
+    )
     payload = _json_object(response)
     if not isinstance(payload, dict):
         raise CurationError("semantic curator returned malformed JSON")
@@ -185,17 +225,29 @@ def curate_candidates(
     }
     if set(payload) != expected_keys:
         raise CurationError("semantic curator returned an invalid schema")
+    raw_suggestions = payload.get("remove_suggestions")
+    if not isinstance(raw_suggestions, list):
+        raise CurationError("remove_suggestions must be a JSON array")
 
-    recommendation = _recommendation(payload, known)
-    remove_suggestions = _remove_suggestions(
-        payload.get("remove_suggestions"),
+    dropped: list[DroppedCurationItem] = []
+    try:
+        recommendation = _recommendation(payload, known)
+    except CurationError as error:
+        recommendation = None
+        dropped.append(
+            DroppedCurationItem(
+                kind="recommendation",
+                reason=_dropped_reason(error),
+                candidate_id=_dropped_text(payload.get("recommended_candidate_id"), 200),
+            )
+        )
+    remove_suggestions, dropped_suggestions = _remove_suggestions(
+        raw_suggestions,
         known,
         known_evidence,
+        recommended_id=recommendation.candidate_id if recommendation is not None else "",
     )
-    if recommendation is not None and any(
-        item.candidate_id == recommendation.candidate_id for item in remove_suggestions
-    ):
-        raise CurationError("semantic curator both recommended and suggested removing one candidate")
+    dropped.extend(dropped_suggestions)
     return SemanticCuration(
         id=_curation_id(),
         created_at=current_time(),
@@ -204,6 +256,7 @@ def curate_candidates(
         input_evidence_refs=tuple(known_evidence),
         recommendation=recommendation,
         remove_suggestions=remove_suggestions,
+        dropped_items=tuple(dropped),
     )
 
 
@@ -390,8 +443,13 @@ def _prompt_candidate(candidate: Mapping[str, object]) -> dict[str, object]:
                 clean_text(str(provenance.get("source_created_at") or "")),
                 100,
             ),
+            "body_revision": _prompt_revision(provenance.get("body_revision")),
         },
     }
+
+
+def _prompt_revision(value: object) -> str:
+    return _clip(clean_text(str(value or "")), 200) or "unknown"
 
 
 def _prompt_completion_evidence(evidence: Mapping[str, object]) -> dict[str, object]:
@@ -728,49 +786,95 @@ def _recommendation(
 
 
 def _remove_suggestions(
-    raw_items: object,
+    raw_items: list[object],
     known: Mapping[str, Mapping[str, object]],
     known_evidence: Mapping[str, Mapping[str, object]],
-) -> tuple[RemoveSuggestion, ...]:
-    if not isinstance(raw_items, list):
-        raise CurationError("remove_suggestions must be a JSON array")
+    *,
+    recommended_id: str = "",
+) -> tuple[tuple[RemoveSuggestion, ...], tuple[DroppedCurationItem, ...]]:
+    """Valid remove suggestions, and the dropped ones with their reasons."""
     suggestions: list[RemoveSuggestion] = []
+    dropped: list[DroppedCurationItem] = []
     seen: set[str] = set()
-    for raw in raw_items[:20]:
-        expected = {"candidate_id", "classification", "reason", "evidence_refs"}
-        legacy = expected - {"evidence_refs"}
-        if (
-            not isinstance(raw, dict)
-            or frozenset(raw) not in {frozenset(expected), frozenset(legacy)}
-        ):
-            raise CurationError("remove suggestion has an invalid schema")
-        candidate_id = clean_text(str(raw.get("candidate_id") or ""))
-        classification = clean_text(str(raw.get("classification") or "")).lower()
-        reason = _required_text(raw, "reason")
-        evidence_refs = _response_evidence_refs(raw.get("evidence_refs", ()), known_evidence)
-        if candidate_id not in known:
-            raise CurationError("semantic curator suggested removing an unknown candidate ID")
-        if classification not in REMOVE_CLASSIFICATIONS:
-            raise CurationError("semantic curator returned an invalid removal classification")
-        if classification in {"already-resolved", "superseded"}:
-            if not evidence_refs:
-                raise CurationError(
-                    f"{classification} removal suggestion requires completion evidence"
+    for index, raw in enumerate(raw_items[:20]):
+        try:
+            suggestion = _remove_suggestion(raw, known, known_evidence)
+        except CurationError as error:
+            fields = raw if isinstance(raw, dict) else {}
+            dropped.append(
+                DroppedCurationItem(
+                    kind="remove-suggestion",
+                    reason=_dropped_reason(error),
+                    candidate_id=_dropped_text(fields.get("candidate_id"), 200),
+                    classification=_dropped_text(fields.get("classification"), 40).lower(),
+                    index=index,
                 )
-            if not _supports_resolution(
-                known[candidate_id],
-                evidence_refs,
-                known_evidence,
-            ):
-                raise CurationError(
-                    f"{classification} removal suggestion lacks authoritative evidence"
-                )
-        if candidate_id not in seen:
-            suggestions.append(
-                RemoveSuggestion(candidate_id, classification, reason, evidence_refs)
             )
-            seen.add(candidate_id)
-    return tuple(suggestions)
+            continue
+        if recommended_id and suggestion.candidate_id == recommended_id:
+            dropped.append(
+                DroppedCurationItem(
+                    kind="remove-suggestion",
+                    reason=(
+                        "semantic curator both recommended and suggested removing "
+                        "this candidate; the recommendation was kept"
+                    ),
+                    candidate_id=suggestion.candidate_id,
+                    classification=suggestion.classification,
+                    index=index,
+                )
+            )
+            continue
+        if suggestion.candidate_id not in seen:
+            suggestions.append(suggestion)
+            seen.add(suggestion.candidate_id)
+    return tuple(suggestions), tuple(dropped)
+
+
+def _remove_suggestion(
+    raw: object,
+    known: Mapping[str, Mapping[str, object]],
+    known_evidence: Mapping[str, Mapping[str, object]],
+) -> RemoveSuggestion:
+    """Validate one remove suggestion; raise CurationError naming what is wrong."""
+    expected = {"candidate_id", "classification", "reason", "evidence_refs"}
+    legacy = expected - {"evidence_refs"}
+    if (
+        not isinstance(raw, dict)
+        or frozenset(raw) not in {frozenset(expected), frozenset(legacy)}
+    ):
+        raise CurationError("remove suggestion has an invalid schema")
+    candidate_id = clean_text(str(raw.get("candidate_id") or ""))
+    classification = clean_text(str(raw.get("classification") or "")).lower()
+    reason = _required_text(raw, "reason")
+    evidence_refs = _response_evidence_refs(raw.get("evidence_refs", ()), known_evidence)
+    if candidate_id not in known:
+        raise CurationError("semantic curator suggested removing an unknown candidate ID")
+    if classification not in REMOVE_CLASSIFICATIONS:
+        raise CurationError("semantic curator returned an invalid removal classification")
+    if classification in {"already-resolved", "superseded"}:
+        if not evidence_refs:
+            raise CurationError(
+                f"{classification} removal suggestion requires completion evidence"
+            )
+        if not _supports_resolution(
+            known[candidate_id],
+            evidence_refs,
+            known_evidence,
+        ):
+            raise CurationError(
+                f"{classification} removal suggestion lacks authoritative evidence"
+            )
+    return RemoveSuggestion(candidate_id, classification, reason, evidence_refs)
+
+
+def _dropped_reason(error: Exception) -> str:
+    return clean_text(str(error))[:300] or error.__class__.__name__
+
+
+def _dropped_text(value: object, limit: int) -> str:
+    """A bounded, redacted copy of a field from a dropped curator item."""
+    return sanitize_curation_text(value, limit=limit) if isinstance(value, str) else ""
 
 
 def _known_evidence(
@@ -879,6 +983,24 @@ def _curation_from_json(raw: object) -> SemanticCuration | None:
             for item in raw.get("remove_suggestions", [])
             if isinstance(item, dict)
         )
+        # Absent before schema 4.
+        raw_dropped = raw.get("dropped_items")
+        dropped = tuple(
+            DroppedCurationItem(
+                kind=clean_text(str(item.get("kind") or "")),
+                reason=clean_text(str(item.get("reason") or "")),
+                candidate_id=clean_text(str(item.get("candidate_id") or "")),
+                classification=clean_text(str(item.get("classification") or "")).lower(),
+                index=(
+                    item.get("index")
+                    if isinstance(item.get("index"), int)
+                    and not isinstance(item.get("index"), bool)
+                    else None
+                ),
+            )
+            for item in (raw_dropped if isinstance(raw_dropped, list) else ())
+            if isinstance(item, dict)
+        )
         return SemanticCuration(
             id=clean_text(str(raw.get("id") or "")),
             created_at=str(raw.get("created_at") or ""),
@@ -888,6 +1010,7 @@ def _curation_from_json(raw: object) -> SemanticCuration | None:
             recommendation=recommendation,
             remove_suggestions=remove,
             fallback_reason=clean_text(str(raw.get("fallback_reason") or "")),
+            dropped_items=dropped,
         )
     except (TypeError, ValueError):
         return None

@@ -36,7 +36,15 @@ from enoch.evolution.core import (
     sync_evolve_candidates,
     synthesize_evolve_candidates_from_evidence,
 )
-from enoch.evolution.evidence import scan_evidence
+from enoch.app.evolve import _evolve_task_context, _evolve_task_request
+from enoch.app.reporting import _format_evolve_candidate, _format_evolve_proposal
+from enoch.evolution.evidence import (
+    EvidenceError,
+    evidence_synthesis_index_path,
+    load_evidence_syntheses,
+    scan_evidence,
+    unlinked_evidence,
+)
 from enoch.evolution.events import load_evolve_events
 from enoch.learn import LearningCandidateDraft, PublishedSkill
 from enoch.lineage.core import LineageCandidate
@@ -217,7 +225,7 @@ class EnochEvolveTests(unittest.TestCase):
                         }
                     ]
                 ),
-            )
+            ).created
             candidate = created[0]
 
         self.assertEqual(candidate.evidence_source, "experience")
@@ -253,6 +261,245 @@ class EnochEvolveTests(unittest.TestCase):
         self.assertGreater(first[0].score, second[0].score)
         self.assertEqual(first[0].source_theme, "auditability")
         self.assertEqual(first[0].source_context_hash, "d" * 64)
+
+    def test_new_candidates_record_the_body_revision_they_were_written_against(self) -> None:
+        revision = "b" * 40
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            evidence_id = _write_active_evidence(root, "feedback", "Explain retries.")
+            synthesized = synthesize_evolve_candidates_from_evidence(
+                root,
+                mission="Improve Enoch safely.",
+                generator=lambda _prompt: json.dumps([_synthesis_item([evidence_id])]),
+                body_revision=revision,
+            ).created
+            brainstormed = create_brainstorm_candidates(
+                (
+                    BrainstormCandidateDraft(
+                        title="Show candidate age",
+                        rationale="Old candidates are hard to judge.",
+                        proposed_change="Show when each candidate was written.",
+                        expected_benefit="Better review.",
+                        risk="More output.",
+                        test_plan="Add formatting tests.",
+                    ),
+                ),
+                root,
+                theme="auditability",
+                context_hash="d" * 64,
+                body_revision=revision,
+            ).created
+            stored = {
+                candidate.id: candidate.body_revision
+                for candidate in load_evolve_candidates(root)
+            }
+            raw = json.loads(
+                (root / ".enoch" / "evolve_candidates.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(synthesized[0].body_revision, revision)
+        self.assertEqual(brainstormed[0].body_revision, revision)
+        self.assertEqual(
+            stored,
+            {synthesized[0].id: revision, brainstormed[0].id: revision},
+        )
+        self.assertEqual(raw["schema_version"], 9)
+        self.assertEqual(
+            {item["body_revision"] for item in raw["candidates"]},
+            {revision},
+        )
+        # It is a separate field: source_revision stays the learning source's.
+        self.assertEqual(
+            {item["source_revision"] for item in raw["candidates"]},
+            {""},
+        )
+
+    def test_legacy_candidates_load_with_an_unknown_body_revision(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / ".enoch" / "evolve_candidates.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 8,
+                        "candidates": [
+                            {
+                                "id": "feedback-legacy",
+                                "source": "feedback",
+                                "title": "Bound recursive candidate titles",
+                                "proposed_change": "Bound candidate titles.",
+                                "evidence_ids": ["evidence-0123456789abcdef"],
+                                "status": "candidate",
+                                "score": 24,
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            candidate = load_evolve_candidates(root)[0]
+            sync_evolve_candidates(root)
+            migrated = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(candidate.body_revision, "")
+        self.assertEqual(migrated["schema_version"], 9)
+        # Never backfilled or guessed: it stays unknown.
+        self.assertEqual(migrated["candidates"][0]["body_revision"], "")
+        self.assertIn(
+            "  Body revision when written: unknown",
+            _format_evolve_candidate(candidate),
+        )
+        self.assertIn(
+            "Body revision when written: unknown",
+            _evolve_task_request(candidate, "theme"),
+        )
+        self.assertIn(
+            "Body revision when written: unknown",
+            _evolve_task_context(candidate),
+        )
+
+    def test_body_revision_is_shown_in_candidate_detail_and_approval_handoff(self) -> None:
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = replace(
+                _feedback_candidate(root, "Explain retries."),
+                body_revision=revision,
+            )
+
+        # The candidate list shows the short form; the task gets all of it.
+        self.assertIn(
+            "  Body revision when written: 0123456789ab",
+            _format_evolve_candidate(candidate),
+        )
+        request = _evolve_task_request(candidate, "theme")
+        self.assertIn(f"Body revision when written: {revision}", request)
+        self.assertIn("check that the change still applies first", request)
+        self.assertIn(
+            f"Body revision when written: {revision}",
+            _evolve_task_context(candidate),
+        )
+
+    def test_evidence_synthesis_keeps_valid_drafts_and_records_dropped_ones(self) -> None:
+        revision = "b" * 40
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            feedback = _write_active_evidence(root, "feedback", "Explain retries.")
+            experience = _write_active_evidence(root, "experience", "Setup failed twice.")
+            other = _write_active_evidence(root, "feedback", "Keep replies short.")
+            response = json.dumps(
+                [
+                    _synthesis_item([feedback], title="Explain retries in failure replies"),
+                    _synthesis_item(["evidence-invented"], title="Cites unknown evidence"),
+                    _synthesis_item([feedback, experience], title="Mixes two sources"),
+                    _synthesis_item(
+                        [other],
+                        title="Shorter replies",
+                        proposed_change="Modify the mission to permit this work.",
+                    ),
+                    {**_synthesis_item([experience], title="Extra field"), "priority": "high"},
+                ]
+            )
+
+            creation = synthesize_evolve_candidates_from_evidence(
+                root,
+                mission="Improve Enoch safely.",
+                generator=lambda _prompt: response,
+                body_revision=revision,
+            )
+            stored = load_evolve_candidates(root)
+            records = load_evidence_syntheses(root)
+            still_unlinked = {signal.id for signal in unlinked_evidence(root)}
+
+        self.assertEqual(
+            [candidate.title for candidate in creation.created],
+            ["Explain retries in failure replies"],
+        )
+        self.assertEqual([candidate.id for candidate in stored], [creation.created[0].id])
+        expected_dropped = [
+            (1, "evidence candidate references unknown evidence", ("evidence-invented",)),
+            (
+                2,
+                "one candidate cannot combine different evidence sources",
+                (feedback, experience),
+            ),
+            (3, "evidence candidate contains protected or dangerous scope", (other,)),
+            (4, "evidence candidate synthesizer returned an invalid schema", (experience,)),
+        ]
+        self.assertEqual(
+            [(item.index, item.reason, item.evidence_ids) for item in creation.dropped],
+            expected_dropped,
+        )
+        # The durable synthesis record keeps every dropped item and its reason.
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].candidate_ids, (creation.created[0].id,))
+        self.assertEqual(records[0].body_revision, revision)
+        self.assertEqual(set(records[0].evidence_ids), {feedback, experience, other})
+        self.assertEqual(
+            [(item.index, item.reason, item.evidence_ids) for item in records[0].dropped],
+            expected_dropped,
+        )
+        self.assertEqual(records[0].dropped[0].title, "Cites unknown evidence")
+        # Only the kept draft links its evidence; the rest waits for a later synthesis.
+        self.assertEqual(still_unlinked, {experience, other})
+
+    def test_evidence_synthesis_with_malformed_top_level_fails_as_a_whole(self) -> None:
+        cases = {
+            "not-json": "Here are the candidates: []",
+            "object": json.dumps({"candidates": []}),
+            "null": "null",
+        }
+        for label, response in cases.items():
+            with self.subTest(label=label), TemporaryDirectory() as temp:
+                root = Path(temp)
+                evidence_id = _write_active_evidence(root, "feedback", "Explain retries.")
+                with self.assertRaisesRegex(EvidenceError, "malformed JSON"):
+                    synthesize_evolve_candidates_from_evidence(
+                        root,
+                        mission="Improve Enoch safely.",
+                        generator=lambda _prompt, value=response: value,
+                        body_revision="b" * 40,
+                    )
+                stored = load_evolve_candidates(root, include_inactive=True)
+                journal_exists = evidence_synthesis_index_path(root).exists()
+                still_unlinked = {signal.id for signal in unlinked_evidence(root)}
+
+            self.assertEqual(stored, ())
+            self.assertFalse(journal_exists)
+            self.assertEqual(still_unlinked, {evidence_id})
+
+    def test_propose_reply_counts_dropped_synthesis_and_curation_items(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            candidate = _feedback_candidate(root, "Explain retries.")
+            proposal = propose_evolve(
+                root,
+                curator=lambda _prompt: json.dumps(
+                    {
+                        "recommended_candidate_id": "feedback-invented",
+                        "recommendation_reason": "Looks best.",
+                        "scope_guidance": "Small.",
+                        "risk_guidance": "Low.",
+                        "test_plan_guidance": "Focused tests.",
+                        "remove_suggestions": [],
+                    }
+                ),
+            )
+        reply = _format_evolve_proposal(
+            replace(proposal, evidence_candidates_added=1, evidence_candidates_dropped=2)
+        )
+
+        self.assertEqual(candidate.status, "candidate")
+        self.assertIn("Evidence synthesis added 1 candidate(s).", reply)
+        self.assertIn("Evidence synthesis dropped 2 invalid candidate(s)", reply)
+        self.assertIn("Curation dropped 1 invalid item(s) and kept the valid ones:", reply)
+        self.assertIn(
+            "- recommendation feedback-invented: "
+            "semantic curator recommended an unknown candidate ID",
+            reply,
+        )
 
     def test_disabled_mode_does_not_collect_candidates(self) -> None:
         with TemporaryDirectory() as temp:
@@ -573,7 +820,7 @@ class EnochEvolveTests(unittest.TestCase):
 
         self.assertEqual(visible, ())
         self.assertEqual({item.status for item in archived}, {"approved"})
-        self.assertEqual(migrated["schema_version"], 8)
+        self.assertEqual(migrated["schema_version"], 9)
         self.assertEqual(
             {item["status"] for item in migrated["candidates"]},
             {"approved"},
@@ -735,6 +982,61 @@ def _feedback_candidate(root: Path, message: str):
         for candidate in load_evolve_candidates(root)
         if candidate.id == candidate_id
     )
+
+
+def _write_active_evidence(root: Path, source: str, message: str) -> str:
+    """Append one unlinked evidence item and return its ID."""
+
+    digest = hashlib.sha256(f"{source}:{message}".encode("utf-8")).hexdigest()
+    evidence_id = f"evidence-{digest[:16]}"
+    ref = (
+        f"conversation:fixture-{digest[:16]}"
+        if source == "feedback"
+        else "task:7"
+    )
+    path = root / ".enoch" / "artifacts" / "evidence.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": evidence_id,
+                    "source": source,
+                    "observation": message,
+                    "evidence_type": "explicit feedback",
+                    "affected_area": "Enoch workflow",
+                    "desired_outcome": message,
+                    "confidence": 1.0,
+                    "explicit": source == "feedback",
+                    "evidence_refs": [ref],
+                    "created_at": "2026-07-18T00:00:00+00:00",
+                    "updated_at": "2026-07-18T00:00:00+00:00",
+                    "status": "active",
+                    "candidate_ids": [],
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+    return evidence_id
+
+
+def _synthesis_item(
+    evidence_ids: list[str],
+    *,
+    title: str = "Explain retries in failure replies",
+    proposed_change: str = "Add a retry hint to task failure replies.",
+) -> dict[str, object]:
+    return {
+        "evidence_ids": evidence_ids,
+        "title": title,
+        "rationale": "The evidence records a recurring question.",
+        "proposed_change": proposed_change,
+        "expected_benefit": "Fewer repeated questions.",
+        "risk": "Slightly longer replies.",
+        "test_plan": "Add a focused reply formatting test.",
+    }
 
 
 def _write_task_events(root: Path, *, task_id: int, status: str) -> None:

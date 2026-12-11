@@ -215,10 +215,18 @@ must cite known evidence IDs and supply:
 - risk; and
 - test plan.
 
-One candidate cannot combine feedback and experience evidence. Output is
-rejected if it references unknown evidence, changes protected scope, proposes a
-dangerous action, omits a required field, or returns anything except the exact
-JSON array schema.
+One candidate cannot combine feedback and experience evidence. An item is
+dropped if it references unknown evidence, changes protected scope, proposes a
+dangerous action, omits a required field, or does not match the exact item
+schema. Each item is checked on its own: the valid ones are kept, and a dropped
+item's evidence stays unlinked for a later synthesis. A response that is not a
+JSON array fails as a whole and changes nothing.
+
+Each synthesis with a valid array is appended to
+`.enoch/artifacts/evidence_syntheses.jsonl`: the evidence it saw, the
+candidates it created, the main commit, and every dropped item with its index,
+reason, cited evidence IDs, and title. `/evolve propose` reports the dropped
+count. Evidence scans stay all-or-nothing, because their cursors depend on it.
 
 Candidate IDs are stable hashes of source, evidence IDs, and title. Candidate
 records preserve both `evidence_ids` and source record references. Once a
@@ -228,6 +236,15 @@ but the linkage append did not.
 
 Legacy feedback/experience candidates that lack evidence IDs remain auditable
 but are retired from the actionable pool.
+
+Feedback, experience, and brainstorming candidates record `body_revision`, the
+authoritative main commit of Enoch's body when they were written, read from the
+repository provider's cached authoritative base. Candidates never expire, so it
+shows which code a candidate describes. It is separate from `source_revision`,
+a learning candidate's external source revision. Candidates stored before
+candidate schema 9, or whose revision could not be read, have it empty and show
+`unknown`; it is never backfilled. `/evolve candidates` shows it, approval
+copies it into the task request and context, and curation sees it.
 
 ## The four candidate pathways
 
@@ -294,8 +311,18 @@ It cannot invent a candidate. New agent-authored ideas must pass through the
 dedicated brainstorming pathway so their input context and provenance remain
 auditable.
 
-Unknown IDs, unsafe scope, invalid resolution evidence, or malformed output
-produce an explicitly labeled deterministic fallback. Suggestions never mutate
+The curator sees each candidate's `body_revision` and the current main commit.
+A candidate written against an older or unknown revision may be obsolete if
+the code it cites changed since; the curator may only suggest its removal.
+
+The recommendation and each remove suggestion are validated on their own.
+Unknown IDs, unsafe scope, or invalid resolution evidence drop only that item;
+it is recorded with its reason in the curation's `dropped_items`, and the valid
+items are kept. An invalid recommendation leaves the valid remove suggestions
+with no recommendation. A remove suggestion for the recommended candidate is
+dropped. `/evolve propose` lists the dropped items. Only output that is not a
+JSON object with exactly the expected keys and a `remove_suggestions` array
+produces an explicitly labeled deterministic fallback. Suggestions never mutate
 state. Approval and removal require explicit commands.
 
 Curations are appended to `.enoch/evolve_curations.jsonl`. Candidate state is

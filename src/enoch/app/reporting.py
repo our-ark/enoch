@@ -695,14 +695,42 @@ def _format_proposal_activity(proposal: EvolveProposal) -> str:
         lines.append(
             f"Evidence synthesis added {proposal.evidence_candidates_added} candidate(s)."
         )
+    if proposal.evidence_candidates_dropped:
+        lines.append(
+            f"Evidence synthesis dropped {proposal.evidence_candidates_dropped} invalid "
+            "candidate(s); their evidence stays unlinked. Reasons are in the synthesis record."
+        )
     if proposal.evidence_synthesis_error:
         lines.append(
             "Evidence synthesis failed without consuming evidence: "
             f"{_clip_activity_text(proposal.evidence_synthesis_error, limit=180)}"
         )
+    curation_dropped = _format_curation_dropped(proposal)
+    if curation_dropped:
+        lines.append(curation_dropped)
     brainstorm = _format_scheduled_brainstorm(proposal)
     if brainstorm:
         lines.append(brainstorm)
+    return "\n".join(lines)
+
+
+def _format_curation_dropped(proposal: EvolveProposal, *, limit: int = 5) -> str:
+    """The curator items validation dropped; the valid ones are shown as usual."""
+
+    dropped = proposal.curation.dropped_items if proposal.curation is not None else ()
+    if not dropped:
+        return ""
+    lines = [f"Curation dropped {len(dropped)} invalid item(s) and kept the valid ones:"]
+    for item in dropped[:limit]:
+        label = "recommendation" if item.kind == "recommendation" else "remove suggestion"
+        target = f" {item.candidate_id}" if item.candidate_id else ""
+        classification = f" [{item.classification}]" if item.classification else ""
+        lines.append(
+            f"- {label}{target}{classification}: "
+            f"{_clip_activity_text(item.reason, limit=140)}"
+        )
+    if len(dropped) > limit:
+        lines.append(f"- {len(dropped) - limit} more in the curation record")
     return "\n".join(lines)
 
 
@@ -823,6 +851,7 @@ def _format_evolve_candidate(candidate: EvolveCandidate) -> list[str]:
             f"signal by {candidate.signal_actor}; candidate by {candidate.candidate_actor}"
         ),
         f"  Score: {candidate.score}",
+        f"  Body revision when written: {candidate.body_revision[:12] or 'unknown'}",
         f"  Rationale: {_clip_activity_text(candidate.rationale, limit=180)}",
         f"  Proposed change: {_clip_activity_text(candidate.proposed_change, limit=180)}",
         f"  Test plan: {_clip_activity_text(candidate.test_plan, limit=180)}",

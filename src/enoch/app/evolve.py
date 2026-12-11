@@ -22,6 +22,7 @@ from enoch.evolution.core import (
     MODE_AUTO_EVOLVE,
     MODE_DISABLED,
     BrainstormCreation,
+    EvidenceCandidateCreation,
     EvolveCandidate,
     EvolveProposal,
     acknowledge_evolve_schedule,
@@ -374,16 +375,33 @@ class EvolveMixin:
             self.root,
             theme=request.theme,
             context_hash=request.context_hash,
+            body_revision=self._candidate_body_revision(),
         )
+
+    def _candidate_body_revision(self) -> str:
+        """The authoritative main commit new candidates are written against.
+
+        Read from the repository provider's authoritative base without a
+        fetch: the cached ref /version also reports, which task starts and
+        updates refresh. Empty when unknown; that never blocks evolve.
+        """
+
+        try:
+            return clean_text(self.repository.authoritative_base(self.root).revision.id)
+        except StaleDaemonEpoch:
+            raise
+        except Exception:  # noqa: BLE001 - an unknown revision is recorded as unknown
+            return ""
 
     def _propose_evolve(self, chat_id: int, *, trigger: str) -> EvolveProposal:
         scan_results: tuple[EvidenceScanResult, ...] = ()
-        evidence_candidates: tuple[EvolveCandidate, ...] = ()
+        evidence_candidates = EvidenceCandidateCreation()
         synthesis_error = ""
         brainstorm_status = ""
         brainstorm_created = 0
         brainstorm_existing = 0
         brainstorm_error = ""
+        body_revision = self._candidate_body_revision()
         if load_evolve_state(self.root).mode != MODE_DISABLED:
             scan_results = self._scan_evidence_sources(
                 chat_id,
@@ -405,6 +423,7 @@ class EvolveMixin:
                         prompt,
                         phase="candidate-synthesis",
                     ),
+                    body_revision=body_revision,
                 )
             except (
                 AgentRuntimeError,
@@ -469,11 +488,13 @@ class EvolveMixin:
             ),
             # Tasks whose PRs landed here count as authoritative evidence.
             authoritative_repository=self._authoritative_repository(),
+            body_revision=body_revision,
         )
         proposal = replace(
             proposal,
             evidence_scan_results=scan_results,
-            evidence_candidates_added=len(evidence_candidates),
+            evidence_candidates_added=len(evidence_candidates.created),
+            evidence_candidates_dropped=len(evidence_candidates.dropped),
             evidence_synthesis_error=synthesis_error,
             scheduled_brainstorm_status=brainstorm_status,
             scheduled_brainstorm_created=brainstorm_created,
@@ -1078,11 +1099,14 @@ def _evolve_task_request(candidate: EvolveCandidate, theme: str) -> str:
         f"Source theme: {candidate.source_theme or 'none'}",
         f"Source context hash: {candidate.source_context_hash or 'none'}",
         f"Source created at: {candidate.source_created_at or 'none'}",
+        f"Body revision when written: {candidate.body_revision or 'unknown'}",
         f"Proposed change: {candidate.proposed_change}",
         f"Expected benefit: {candidate.expected_benefit}",
         f"Risk: {candidate.risk}",
         f"Test plan: {candidate.test_plan}",
         "",
+        "The candidate was written against that body revision of main. If the code "
+        "it describes has changed since, check that the change still applies first.",
         "Keep the change small, reversible, and covered by focused tests. "
         "When implementation is complete and tests pass, open a ready-for-review PR for human review; do not merge it.",
         "The worker task context contains an Evolution provenance section. "
@@ -1112,6 +1136,7 @@ def _evolve_task_context(candidate: EvolveCandidate) -> str:
             f"Source theme: {candidate.source_theme or 'none'}",
             f"Source context hash: {candidate.source_context_hash or 'none'}",
             f"Source created at: {candidate.source_created_at or 'none'}",
+            f"Body revision when written: {candidate.body_revision or 'unknown'}",
             f"Score: {candidate.score}",
             f"Rationale: {candidate.rationale}",
             f"Proposed change: {candidate.proposed_change}",

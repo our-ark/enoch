@@ -138,6 +138,41 @@ class EvidenceCandidateDraft:
 
 
 @dataclass(frozen=True)
+class DroppedCandidateDraft:
+    """A synthesized candidate that failed validation, kept for audit only."""
+
+    # Position of the item in the synthesizer's JSON array.
+    index: int
+    reason: str
+    evidence_ids: tuple[str, ...] = ()
+    title: str = ""
+
+
+@dataclass(frozen=True)
+class EvidenceSynthesis:
+    """Valid drafts of one synthesis response and the items validation dropped."""
+
+    drafts: tuple[EvidenceCandidateDraft, ...] = ()
+    dropped: tuple[DroppedCandidateDraft, ...] = ()
+
+
+@dataclass(frozen=True)
+class EvidenceSynthesisRecord:
+    """One evidence-to-candidate synthesis, appended to evidence_syntheses.jsonl."""
+
+    id: str
+    created_at: str
+    # Unlinked evidence offered to the synthesizer.
+    evidence_ids: tuple[str, ...]
+    # Candidates this synthesis created.
+    candidate_ids: tuple[str, ...]
+    # Valid drafts already stored by an earlier, interrupted synthesis.
+    existing_candidate_ids: tuple[str, ...] = ()
+    dropped: tuple[DroppedCandidateDraft, ...] = ()
+    body_revision: str = ""
+
+
+@dataclass(frozen=True)
 class _ConversationTurn:
     ref: str
     occurred_at: str
@@ -164,6 +199,10 @@ def evidence_index_path(root: Path | None = None) -> Path:
 
 def evidence_scan_index_path(root: Path | None = None) -> Path:
     return artifact_path("evidence_scans.jsonl", root)
+
+
+def evidence_synthesis_index_path(root: Path | None = None) -> Path:
+    return artifact_path("evidence_syntheses.jsonl", root)
 
 
 def load_evidence_settings(root: Path | None = None) -> EvidenceSettings:
@@ -368,10 +407,15 @@ def synthesize_evidence_candidates(
     existing_candidates: Iterable[Mapping[str, object]],
     generator: EvidenceGenerator,
     limit: int = MAX_CANDIDATES_PER_SYNTHESIS,
-) -> tuple[EvidenceCandidateDraft, ...]:
+) -> EvidenceSynthesis:
+    """Validate each synthesized candidate on its own.
+
+    An invalid item is dropped with its reason and the valid ones are kept.
+    A response that is not a JSON array raises EvidenceError.
+    """
     signals = tuple(evidence)
     if not signals:
-        return ()
+        return EvidenceSynthesis()
     bounded_limit = max(1, min(int(limit), MAX_CANDIDATES_PER_SYNTHESIS))
     prompt = evidence_candidate_prompt(
         signals,
@@ -385,42 +429,17 @@ def synthesize_evidence_candidates(
         raise EvidenceError("evidence candidate synthesizer returned malformed JSON")
     known = {signal.id: signal for signal in signals}
     drafts: list[EvidenceCandidateDraft] = []
+    dropped: list[DroppedCandidateDraft] = []
     used_groups: set[tuple[str, ...]] = set()
-    for raw in payload[:bounded_limit]:
-        if not isinstance(raw, dict) or set(raw) != {
-            "evidence_ids",
-            "title",
-            "rationale",
-            "proposed_change",
-            "expected_benefit",
-            "risk",
-            "test_plan",
-        }:
-            raise EvidenceError("evidence candidate synthesizer returned an invalid schema")
-        evidence_ids = _response_string_tuple(raw.get("evidence_ids"))
-        if not evidence_ids or any(evidence_id not in known for evidence_id in evidence_ids):
-            raise EvidenceError("evidence candidate references unknown evidence")
-        sources = {known[evidence_id].source for evidence_id in evidence_ids}
-        if len(sources) != 1:
-            raise EvidenceError("one candidate cannot combine different evidence sources")
-        fields = {
-            key: _required_text(raw, key, limit=1200)
-            for key in (
-                "title",
-                "rationale",
-                "proposed_change",
-                "expected_benefit",
-                "risk",
-                "test_plan",
-            )
-        }
-        if not candidate_scope_is_safe(fields):
-            raise EvidenceError("evidence candidate contains protected or dangerous scope")
-        group = tuple(sorted(set(evidence_ids)))
+    for index, raw in enumerate(payload[:bounded_limit]):
+        try:
+            group, source, fields = _validated_candidate_item(raw, known)
+        except EvidenceError as error:
+            dropped.append(_dropped_candidate_draft(index, raw, error))
+            continue
         if group in used_groups:
             continue
         used_groups.add(group)
-        source = sources.pop()
         refs = _dedupe(
             ref
             for evidence_id in group
@@ -438,7 +457,114 @@ def synthesize_evidence_candidates(
                 **fields,
             )
         )
-    return tuple(drafts)
+    return EvidenceSynthesis(drafts=tuple(drafts), dropped=tuple(dropped))
+
+
+def _validated_candidate_item(
+    raw: object,
+    known: Mapping[str, EvidenceSignal],
+) -> tuple[tuple[str, ...], str, dict[str, str]]:
+    """Return the evidence group, source and fields of one valid item.
+
+    Raises EvidenceError naming the first rule the item breaks.
+    """
+    if not isinstance(raw, dict) or set(raw) != {
+        "evidence_ids",
+        "title",
+        "rationale",
+        "proposed_change",
+        "expected_benefit",
+        "risk",
+        "test_plan",
+    }:
+        raise EvidenceError("evidence candidate synthesizer returned an invalid schema")
+    evidence_ids = _response_string_tuple(raw.get("evidence_ids"))
+    if not evidence_ids or any(evidence_id not in known for evidence_id in evidence_ids):
+        raise EvidenceError("evidence candidate references unknown evidence")
+    sources = {known[evidence_id].source for evidence_id in evidence_ids}
+    if len(sources) != 1:
+        raise EvidenceError("one candidate cannot combine different evidence sources")
+    fields = {
+        key: _required_text(raw, key, limit=1200)
+        for key in (
+            "title",
+            "rationale",
+            "proposed_change",
+            "expected_benefit",
+            "risk",
+            "test_plan",
+        )
+    }
+    if not candidate_scope_is_safe(fields):
+        raise EvidenceError("evidence candidate contains protected or dangerous scope")
+    return tuple(sorted(set(evidence_ids))), sources.pop(), fields
+
+
+def _dropped_candidate_draft(
+    index: int,
+    raw: object,
+    error: EvidenceError,
+) -> DroppedCandidateDraft:
+    """Identify a dropped item by bounded, redacted copies of what it cited."""
+    evidence_ids: tuple[str, ...] = ()
+    title = ""
+    if isinstance(raw, dict):
+        raw_ids = raw.get("evidence_ids")
+        if isinstance(raw_ids, list):
+            evidence_ids = _dedupe(
+                _bounded_prompt_text(value, limit=200)
+                for value in raw_ids[:20]
+                if isinstance(value, str)
+            )
+        raw_title = raw.get("title")
+        if isinstance(raw_title, str):
+            title = _bounded_prompt_text(raw_title, limit=200)
+    return DroppedCandidateDraft(
+        index=index,
+        reason=clean_text(str(error))[:300] or error.__class__.__name__,
+        evidence_ids=evidence_ids,
+        title=title,
+    )
+
+
+def record_evidence_synthesis(
+    root: Path | None = None,
+    *,
+    evidence_ids: Iterable[str],
+    candidate_ids: Iterable[str],
+    existing_candidate_ids: Iterable[str] = (),
+    dropped: Iterable[DroppedCandidateDraft] = (),
+    body_revision: str = "",
+) -> EvidenceSynthesisRecord:
+    record = EvidenceSynthesisRecord(
+        id=f"evidence-synthesis-{uuid4().hex}",
+        created_at=current_time(),
+        evidence_ids=_dedupe(evidence_ids),
+        candidate_ids=_dedupe(candidate_ids),
+        existing_candidate_ids=_dedupe(existing_candidate_ids),
+        dropped=tuple(dropped),
+        body_revision=clean_text(body_revision),
+    )
+    _append_jsonl(evidence_synthesis_index_path(root), (asdict(record),))
+    return record
+
+
+def load_evidence_syntheses(
+    root: Path | None = None,
+    *,
+    limit: int = 5000,
+) -> tuple[EvidenceSynthesisRecord, ...]:
+    if limit <= 0:
+        return ()
+    records = [
+        record
+        for record in (
+            _synthesis_from_json(raw)
+            for raw in _jsonl_objects("evidence_syntheses.jsonl", root)
+        )
+        if record is not None
+    ]
+    return tuple(records[-limit:])
 
 
 def evidence_candidate_prompt(
@@ -988,6 +1114,32 @@ def _scan_from_json(raw: Mapping[str, object]) -> EvidenceScanRecord | None:
         task_markers=markers,
         evidence_ids=_loaded_string_tuple(raw.get("evidence_ids")),
         error=clean_text(str(raw.get("error") or "")),
+    )
+
+
+def _synthesis_from_json(raw: Mapping[str, object]) -> EvidenceSynthesisRecord | None:
+    synthesis_id = clean_text(str(raw.get("id") or ""))
+    if not synthesis_id:
+        return None
+    raw_dropped = raw.get("dropped")
+    dropped = tuple(
+        DroppedCandidateDraft(
+            index=_positive_int(item.get("index")) or 0,
+            reason=clean_text(str(item.get("reason") or "")),
+            evidence_ids=_loaded_string_tuple(item.get("evidence_ids")),
+            title=clean_text(str(item.get("title") or "")),
+        )
+        for item in (raw_dropped if isinstance(raw_dropped, list) else ())
+        if isinstance(item, dict)
+    )
+    return EvidenceSynthesisRecord(
+        id=synthesis_id,
+        created_at=str(raw.get("created_at") or ""),
+        evidence_ids=_loaded_string_tuple(raw.get("evidence_ids")),
+        candidate_ids=_loaded_string_tuple(raw.get("candidate_ids")),
+        existing_candidate_ids=_loaded_string_tuple(raw.get("existing_candidate_ids")),
+        dropped=dropped,
+        body_revision=clean_text(str(raw.get("body_revision") or "")),
     )
 
 
