@@ -191,6 +191,10 @@ class PendingMerge:
     # The Enoch task that published this review, or 0. Such a merge holds the
     # task queue until it lands or stops ("land before next").
     task_id: int = 0
+    # The human authorization of the latest request: ``/pr merge`` or a PR
+    # auto-merge policy (enoch.app.reviews). Empty for entries stored before
+    # it was recorded.
+    trigger: str = ""
 
     @property
     def key(self) -> str:
@@ -371,8 +375,9 @@ class PendingMergeController:
         run_authorized: Callable[..., Any],
         notify: Callable[[ConversationId, str, str], None],
         record_event: Callable[..., None],
-        # Runs after the watcher lands ``entry``, e.g. to mark an update pending.
-        after_land: Callable[["PendingMerge"], None] = lambda _entry: None,
+        # Runs after the watcher lands ``entry``, e.g. to mark an update pending;
+        # also gets the forge's land result (None when it returned nothing).
+        after_land: Callable[["PendingMerge", Any], None] = lambda _entry, _result: None,
         queue_fix: Callable[[ConversationId, str, str], int] | None = None,
         task_status: Callable[[int], str | None] = lambda _task_id: None,
         # How a review ended (url, outcome), for task dependencies; never raises.
@@ -450,6 +455,7 @@ class PendingMergeController:
         current: ReviewRecord,
         *,
         task_id: int = 0,
+        trigger: str = "",
     ) -> MergePlan:
         """Decide how to handle a human's merge request for ``current``.
 
@@ -457,6 +463,8 @@ class PendingMergeController:
         without check-status, use the existing landing path, so the forge's
         own refusal messages still apply. ``task_id`` names the Enoch task that
         published the review; a pending merge for it holds the task queue.
+        ``trigger`` names the human authorization (``/pr merge`` or a PR
+        auto-merge policy) and is kept on a pending merge.
         """
 
         if not self.supported() or _terminal_refusal(current):
@@ -491,7 +499,7 @@ class PendingMergeController:
                 if not self._can_repair():
                     self.discard(current)
                     return MergePlan("reply", _ci_failed_message(number, checks, current))
-                return self._plan_repair(chat_id, current, checks, label, task_id)
+                return self._plan_repair(chat_id, current, checks, label, task_id, trigger)
             # Otherwise the forge could not answer now: wait, never refuse.
         if merge_state == "behind" and not self._can_update():
             return MergePlan(
@@ -499,7 +507,7 @@ class PendingMergeController:
                 f"{label} is behind {base} and must be updated before it can merge. "
                 "This forge cannot update review branches automatically.",
             )
-        entry = self._record_request(chat_id, current, task_id)
+        entry = self._record_request(chat_id, current, task_id, trigger)
         if merge_state == "behind":
             entry = self._update_branch(entry, head)
         reasons = _waiting_reasons(merge_state, checks if checks_current else None, base)
@@ -518,10 +526,11 @@ class PendingMergeController:
         checks: ReviewCheckReport,
         label: str,
         task_id: int = 0,
+        trigger: str = "",
     ) -> MergePlan:
         """Record the request for a red review and start repairing it right away."""
 
-        entry = self._record_request(chat_id, current, task_id)
+        entry = self._record_request(chat_id, current, task_id, trigger)
         number = entry.number
         fixing = entry.repair.active_attempt
         if fixing is not None:
@@ -1087,7 +1096,7 @@ class PendingMergeController:
             ):
                 return _Outcome(entry)  # cancelled meanwhile; _remove will no-op
         review = self._review()
-        self._run_authorized(
+        result = self._run_authorized(
             "forge.land",
             ("forge.land",),
             review.land_review,
@@ -1095,7 +1104,7 @@ class PendingMergeController:
             root=self.root,
         )
         try:
-            self._after_land(entry)
+            self._after_land(entry, result)
         except StaleDaemonEpoch:
             raise
         except Exception as error:  # noqa: BLE001 - the merge already happened
@@ -1740,6 +1749,7 @@ class PendingMergeController:
         chat_id: ConversationId,
         current: ReviewRecord,
         task_id: int = 0,
+        trigger: str = "",
     ) -> PendingMerge:
         head = _head(current)
         entry = PendingMerge(
@@ -1753,6 +1763,7 @@ class PendingMergeController:
             chat_id=chat_id,
             base_branch=_base_branch(current),
             task_id=max(0, int(task_id or 0)),
+            trigger=trigger.strip(),
         )
         with self._lock:
             entries = self._load()
@@ -2103,6 +2114,7 @@ def _entry_to_json(entry: PendingMerge) -> dict[str, object]:
         "update_failures": entry.update_failures,
         "update_error": entry.update_error,
         "task_id": entry.task_id,
+        "trigger": entry.trigger,
     }
 
 
@@ -2152,6 +2164,7 @@ def _entry_from_json(item: object) -> PendingMerge | None:
         update_failures=update_failures,
         update_error=str(item.get("update_error") or "").strip(),
         task_id=task_id,
+        trigger=str(item.get("trigger") or "").strip(),
     )
 
 

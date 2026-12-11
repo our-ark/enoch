@@ -267,7 +267,15 @@ class LandBeforeNextTests(unittest.TestCase):
         self.assertIn(": landed.", note)
         self.assertEqual(forge.merges, ["head-91"])
         after.assert_called_once_with(
-            LandedReview("#91", URL, "our-ark/enoch", "main")
+            LandedReview(
+                "#91",
+                URL,
+                "our-ark/enoch",
+                "main",
+                revision="merged-91",
+                landed_at="2026-11-24T19:00:00Z",
+                trigger="pr-auto-merge:setting",
+            )
         )
         self.assertIsNone(app._land_hold())
 

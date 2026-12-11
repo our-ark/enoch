@@ -1373,6 +1373,54 @@ def record_task_review_outcome(
         return tuple(updated)
 
 
+def landed_task_reviews(
+    root: Path | None = None,
+    *,
+    repository: str,
+) -> dict[int, tuple[str, ...]]:
+    """Finished tasks whose published reviews on ``repository`` all landed.
+
+    Read from the review outcomes stored on each task
+    (``record_task_review_outcome``). Enoch records ``landed`` for every merge
+    it performs (``/pr merge``, the pending-merge watcher, PR auto-merge) and
+    for an awaited review it finds already merged, so reviews that landed
+    before this is read count too. ``landed`` is only recorded after the forge
+    reports the review merged.
+
+    Maps each task id to its landed review URLs. Reviews on other repositories
+    are ignored, and a task with any review on ``repository`` that has not
+    landed is left out. An empty ``repository`` matches nothing.
+    """
+
+    wanted = repository.strip().casefold()
+    if not wanted:
+        return {}
+    status = task_queue_status(root)
+    landed: dict[int, tuple[str, ...]] = {}
+    for job in (*status.history, *status.awaiting):
+        reviews = tuple(
+            url for url in published_reviews(job) if _review_repository(url) == wanted
+        )
+        if not reviews:
+            continue
+        outcomes = {review_key(url): outcome for url, outcome in job.review_outcomes.items()}
+        if all(outcomes.get(review_key(url)) == REVIEW_LANDED for url in reviews):
+            landed[job.id] = reviews
+    return landed
+
+
+_REVIEW_REPOSITORY = re.compile(
+    r"^https?://[^/]+/(?P<repository>.+?)/(?:-/)?(?:pull|pulls|merge_requests)/\d+/?$"
+)
+
+
+def _review_repository(url: str) -> str:
+    """Case-folded ``owner/name`` of a forge review URL, or ""."""
+
+    match = _REVIEW_REPOSITORY.match(url.strip())
+    return match.group("repository").casefold() if match else ""
+
+
 def regress_task(
     task_id: int,
     root: Path | None = None,

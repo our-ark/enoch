@@ -444,7 +444,13 @@ def propose_evolve(
     curator: CurationGenerator | None = None,
     mission: str = "",
     curation_limit: int = DEFAULT_CURATION_LIMIT,
+    authoritative_repository: str = "",
 ) -> EvolveProposal:
+    """Curate the candidate pool; nothing is approved, queued or removed.
+
+    ``authoritative_repository`` (``owner/name``) lets completion evidence
+    treat tasks whose reviews landed there as authoritative body changes.
+    """
     report = evolve_report(root)
     candidates = tuple(
         candidate
@@ -461,7 +467,11 @@ def propose_evolve(
         else:
             completion_evidence: tuple[dict[str, object], ...] = ()
             try:
-                completion_evidence = recent_completion_evidence(snapshots, root)
+                completion_evidence = recent_completion_evidence(
+                    snapshots,
+                    root,
+                    authoritative_repository=authoritative_repository,
+                )
             except (OSError, RuntimeError, TimeoutError, ValueError) as evidence_error:
                 detail = clean_text(str(evidence_error)) or evidence_error.__class__.__name__
                 curation = deterministic_fallback(

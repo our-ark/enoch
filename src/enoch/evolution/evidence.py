@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -25,6 +26,16 @@ MAX_SIGNALS_PER_SCAN = 10
 MAX_CANDIDATES_PER_SYNTHESIS = 5
 EVIDENCE_SOURCES = {"feedback", "experience"}
 EVIDENCE_STATUSES = {"active", "linked", "dismissed", "resolved", "superseded"}
+# Wait before the next threshold scan of a source after 1, 2, 3, then 4 or
+# more failed scans of it in a row. Forced scans never wait.
+THRESHOLD_SCAN_BACKOFF = (
+    timedelta(minutes=5),
+    timedelta(minutes=30),
+    timedelta(hours=2),
+    timedelta(hours=6),
+)
+# Failed scans of one source in a row after which the human is told once.
+SCAN_FAILURE_NOTICE_COUNT = 3
 EvidenceGenerator = Callable[[str], str]
 
 _SECRET_PATTERN = re.compile(
@@ -88,6 +99,27 @@ class EvidenceScanResult:
     status: str
     reason: str
     error: str = ""
+
+
+@dataclass(frozen=True)
+class EvidenceScanFailures:
+    """Failed scans of one source in a row since its last completed scan."""
+
+    source: str
+    count: int = 0
+    # The first failed scan of this streak; a completed scan starts a new one.
+    first_scan_id: str = ""
+    last_failed_at: str = ""
+    last_error: str = ""
+
+    @property
+    def retry_at(self) -> datetime | None:
+        """When a threshold scan of the source may run again; None means now."""
+
+        failed_at = _parse_scan_time(self.last_failed_at)
+        if self.count <= 0 or failed_at is None:
+            return None
+        return failed_at + threshold_scan_backoff(self.count)
 
 
 @dataclass(frozen=True)
@@ -230,6 +262,38 @@ def load_evidence_scans(
             continue
         records.append(record)
     return tuple(records[-limit:])
+
+
+def threshold_scan_backoff(failures: int) -> timedelta:
+    """How long threshold scans of a source wait after ``failures`` failed scans in a row."""
+
+    if failures <= 0:
+        return timedelta(0)
+    return THRESHOLD_SCAN_BACKOFF[min(failures, len(THRESHOLD_SCAN_BACKOFF)) - 1]
+
+
+def evidence_scan_failures(root: Path | None = None) -> dict[str, EvidenceScanFailures]:
+    """Each source's failed scans in a row, read from the scan journal.
+
+    Every scan that reached the scanner is journaled, threshold or forced,
+    and a completed scan ends the streak. Deriving it from the journal keeps
+    the back-off across daemon restarts without extra state.
+    """
+
+    streaks = {source: EvidenceScanFailures(source) for source in sorted(EVIDENCE_SOURCES)}
+    for record in load_evidence_scans(root):
+        if record.status == "completed":
+            streaks[record.source] = EvidenceScanFailures(record.source)
+            continue
+        current = streaks.get(record.source, EvidenceScanFailures(record.source))
+        streaks[record.source] = EvidenceScanFailures(
+            source=record.source,
+            count=current.count + 1,
+            first_scan_id=current.first_scan_id or record.id,
+            last_failed_at=record.created_at,
+            last_error=record.error,
+        )
+    return streaks
 
 
 def pending_evidence_counts(root: Path | None = None) -> dict[str, int]:
@@ -925,6 +989,14 @@ def _scan_from_json(raw: Mapping[str, object]) -> EvidenceScanRecord | None:
         evidence_ids=_loaded_string_tuple(raw.get("evidence_ids")),
         error=clean_text(str(raw.get("error") or "")),
     )
+
+
+def _parse_scan_time(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def _json_array(response: str) -> object:

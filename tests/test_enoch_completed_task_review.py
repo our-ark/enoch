@@ -201,7 +201,17 @@ class CompletedTaskReviewTests(unittest.TestCase):
 
         self.assertEqual(finished.review_urls, (URL,))
         self.assertEqual(forge.merges, ["head-91"])
-        after.assert_called_once_with(LandedReview("#91", URL, "our-ark/enoch", "main"))
+        after.assert_called_once_with(
+            LandedReview(
+                "#91",
+                URL,
+                "our-ark/enoch",
+                "main",
+                revision="merged-91",
+                landed_at="2026-11-24T19:00:00Z",
+                trigger="pr-auto-merge:setting",
+            )
+        )
         self.assertIsNone(app._land_hold())
 
     def test_with_auto_merge_off_the_pr_is_recorded_and_watched_only(self) -> None:

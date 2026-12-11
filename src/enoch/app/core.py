@@ -209,7 +209,6 @@ from enoch.tasks.queue import (
     TaskJob,
     task_has_unfinished_review,
 )
-from enoch.app.auto_update import LandedReview
 from enoch.app.restarts import (
     SHUTDOWN_SIGNALLED,
     RestartCoordinator,
@@ -603,14 +602,7 @@ class EnochApplication(
                 self.root,
                 **kwargs,
             ),
-            after_land=lambda entry: self._after_requested_merge(
-                LandedReview(
-                    label=entry.label,
-                    url=entry.url,
-                    repository=entry.repository,
-                    base_branch=entry.base_branch,
-                )
-            ),
+            after_land=lambda entry, result: self._after_pending_merge_landed(entry, result),
             queue_fix=self._queue_ci_fix_task,
             task_status=self._task_status_for,
             review_outcome=self._record_review_outcome,

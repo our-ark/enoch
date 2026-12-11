@@ -29,9 +29,18 @@ from enoch.app.pending_merges import (
 )
 from enoch.app.task_board import render_task_board
 from enoch.commands import pr_usage
+from enoch.evolution.core import EvolveCandidate
+from enoch.evolution.curation import recent_completion_evidence
+from enoch.evolution.events import load_evolve_events
 from enoch.identity import load_identity
 from enoch.providers.forge import FunctionForgeProvider
-from enoch.tasks.queue import TaskQueueStatus
+from enoch.tasks.queue import (
+    TaskQueueStatus,
+    begin_next_task,
+    complete_task,
+    enqueue_task,
+    task_queue_status,
+)
 from our_ark_github.workflow import PublishError, _require_mergeable_pull_request
 from our_ark_provider_kit import (
     PullRequestBranchUpdateResult,
@@ -830,6 +839,183 @@ class PendingMergeTests(unittest.TestCase):
             ).list_lines(),
             tuple,
         )
+
+
+class MergeOutcomeTests(unittest.TestCase):
+    """A task PR Enoch lands is recorded for evolution.
+
+    Every task gets the durable ``landed`` outcome that makes its change
+    authoritative completion evidence; a candidate's task also gets a
+    realtime ``promoted`` event naming the human authorization it ran under.
+    """
+
+    def setUp(self) -> None:
+        worker = patch.object(EnochApplication, "_maybe_start_task_worker")
+        worker.start()
+        self.addCleanup(worker.stop)
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def _app(self, forge: _Forge) -> EnochApplication:
+        app = EnochApplication(
+            load_identity(),
+            self.root,
+            _Chat(),
+            runtime=_Runtime(),
+            review=_review(forge),
+        )
+        app.pending_merges._now = lambda: START
+        app.pending_merges.interval_seconds = 0
+        # The temporary root has no Git remote; name Enoch's own repository.
+        app._authoritative_repository = lambda: "our-ark/enoch"
+        app._authoritative_branch_name = lambda: "main"
+        return app
+
+    def _task(self, *, candidate: bool) -> int:
+        """A completed task that published PR #91, from an approved candidate or not."""
+
+        provenance = {}
+        if candidate:
+            _write_approved_candidate(self.root)
+            provenance = {
+                "context_source": "evolve-approve",
+                "source": "feedback",
+                "trigger": "/evolve approve",
+                "candidate_id": "feedback-1",
+                "evidence_source": "feedback",
+                "signal_actor": "human",
+                "candidate_actor": "agent",
+                "approval_actor": "human",
+            }
+        job = enqueue_task("room-1", "Implement the change.", self.root, **provenance)
+        begin_next_task(self.root)
+        complete_task(job.id, self.root, "Opened the PR.", review_urls=(URL,))
+        return job.id
+
+    def _promotions(self):
+        return [event for event in load_evolve_events(self.root) if event.event == "promoted"]
+
+    def _outcomes(self, task_id: int) -> dict[str, str]:
+        job = next(job for job in task_queue_status(self.root).history if job.id == task_id)
+        return job.review_outcomes
+
+    def test_explicit_merge_of_a_candidate_task_records_a_human_promotion(self) -> None:
+        task_id = self._task(candidate=True)
+        forge = _Forge(checks=(ReviewCheck("CI / test", "success"),))
+
+        reply = self._app(forge)._pr("room-1", "merge 91")
+
+        self.assertIn(": landed.", reply)
+        (promoted,) = self._promotions()
+        self.assertEqual(promoted.event_actor, "human")
+        self.assertEqual(promoted.approval_actor, "human")
+        self.assertEqual(promoted.trigger, "/pr merge")
+        self.assertEqual(promoted.candidate_id, "feedback-1")
+        self.assertEqual(promoted.task_id, task_id)
+        self.assertEqual(promoted.review_id, URL)
+        self.assertEqual(promoted.review_urls, (URL,))
+        self.assertEqual(promoted.revision_id, "merged-91")
+        self.assertEqual(promoted.authoritative_revision_id, "merged-91")
+        self.assertEqual(promoted.authoritative_name, "main")
+        self.assertEqual(promoted.promoted_at, "2026-11-24T19:00:00Z")
+        self.assertEqual(promoted.recording_mode, "realtime")
+        self.assertEqual(self._outcomes(task_id), {URL: "landed"})
+        # Merge outcome recording never records adoption.
+        self.assertFalse(any(event.event == "adopted" for event in load_evolve_events(self.root)))
+
+    def test_auto_merge_landed_by_the_watcher_records_its_policy_as_trigger(self) -> None:
+        task_id = self._task(candidate=True)
+        forge = _Forge(merge_state="UNSTABLE", checks=(ReviewCheck("CI / test", "pending"),))
+        app = self._app(forge)
+
+        reply = app._auto_merge_url("room-1", URL, task_id=task_id, policy="auto")
+
+        self.assertIn("isn't ready yet", reply)
+        (entry,) = load_pending_merges(self.root)
+        self.assertEqual(entry.trigger, "pr-auto-merge:auto")
+        self.assertEqual(self._promotions(), [])
+
+        forge.set(merge_state_status="CLEAN", checks=(ReviewCheck("CI / test", "success"),))
+        app.pending_merges.tick()
+
+        self.assertEqual(forge.merges, ["head-91"])
+        (promoted,) = self._promotions()
+        self.assertEqual(promoted.event_actor, "human")
+        self.assertEqual(promoted.trigger, "pr-auto-merge:auto")
+        self.assertEqual(promoted.task_id, task_id)
+        self.assertEqual(promoted.revision_id, "merged-91")
+        self.assertEqual(self._outcomes(task_id), {URL: "landed"})
+
+    def test_watcher_landing_without_a_stored_trigger_is_recorded_as_pending_merge(self) -> None:
+        self._task(candidate=True)
+        forge = _Forge(merge_state="UNSTABLE", checks=(ReviewCheck("CI / test", "pending"),))
+        app = self._app(forge)
+        app._pr("room-1", "merge 91")
+        (entry,) = load_pending_merges(self.root)
+        self.assertEqual(entry.trigger, "/pr merge")
+        # A pending merge stored before triggers were recorded.
+        path = pending_merges_path(self.root)
+        stored = json.loads(path.read_text())
+        del stored["merges"][0]["trigger"]
+        path.write_text(json.dumps(stored))
+
+        forge.set(merge_state_status="CLEAN", checks=(ReviewCheck("CI / test", "success"),))
+        app.pending_merges.tick()
+
+        (promoted,) = self._promotions()
+        self.assertEqual(promoted.event_actor, "human")
+        self.assertEqual(promoted.trigger, "pending-merge")
+
+    def test_ordinary_task_merge_records_the_outcome_but_no_promotion(self) -> None:
+        task_id = self._task(candidate=False)
+        forge = _Forge(checks=(ReviewCheck("CI / test", "success"),))
+
+        self._app(forge)._pr("room-1", "merge 91")
+        evidence = recent_completion_evidence(
+            (), self.root, authoritative_repository="our-ark/enoch"
+        )
+
+        self.assertEqual(self._promotions(), [])
+        self.assertEqual(self._outcomes(task_id), {URL: "landed"})
+        self.assertEqual(evidence[0]["task_id"], task_id)
+        self.assertEqual(evidence[0]["resolution_authority"], "authoritative-body")
+
+    def test_merge_into_another_branch_records_no_promotion(self) -> None:
+        task_id = self._task(candidate=True)
+        forge = _Forge(checks=(ReviewCheck("CI / test", "success"),))
+        forge.set(base_branch="release/v1")
+
+        self._app(forge)._pr("room-1", "merge 91")
+
+        self.assertEqual(forge.merges, ["head-91"])
+        self.assertEqual(self._promotions(), [])
+        self.assertEqual(self._outcomes(task_id), {URL: "landed"})
+
+
+def _write_approved_candidate(root: Path) -> None:
+    candidate = EvolveCandidate(
+        id="feedback-1",
+        source="feedback",
+        title="Explain merge outcomes",
+        rationale="Feedback asked for it.",
+        proposed_change="Add one focused report line.",
+        expected_benefit="Clearer outcomes.",
+        risk="Small.",
+        test_plan="Run one focused test.",
+        evidence_source="feedback",
+        signal_actor="human",
+        candidate_actor="agent",
+        status="approved",
+        evidence_ids=("evidence-0123456789abcdef",),
+        evidence_refs=("conversation:fixture",),
+    )
+    path = root / ".enoch" / "evolve_candidates.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"schema_version": 8, "candidates": [candidate.__dict__]}),
+        encoding="utf-8",
+    )
 
 
 def _review(forge: _Forge):

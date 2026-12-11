@@ -59,6 +59,16 @@ from enoch.app.pending_merges import LANDED, OPEN_REVIEW_LIST_LIMIT, PendingMerg
 
 # Trigger of the automatic CI fix tasks the pending-merge watcher queues.
 CI_REPAIR_TRIGGER = "ci-repair"
+# The human authorization a merge Enoch performs runs under; kept on a pending
+# merge and recorded on the evolution promotion of a candidate's task. Every
+# one is a human decision: an explicit merge request (/pr merge or its
+# natural-language form), or a PR auto-merge policy the human set, per task
+# (--merge=auto, ``pr-auto-merge:auto``) or for all tasks (/pr auto-merge on,
+# ``pr-auto-merge:setting``).
+MERGE_REQUEST_TRIGGER = "/pr merge"
+AUTO_MERGE_TRIGGER_PREFIX = "pr-auto-merge"
+# Trigger of a watcher landing whose pending merge predates stored triggers.
+PENDING_MERGE_TRIGGER = "pending-merge"
 # "PR #N" references in a completed task's result that are inspected to find
 # the task's own PR before falling back to one listing of open reviews.
 MAX_REVIEW_REFERENCE_CHECKS = 3
@@ -127,6 +137,7 @@ class ReviewsMixin:
                 chat_id,
                 current,
                 task_id=self._task_for_review(current.identity.url or parts[1]),
+                trigger=MERGE_REQUEST_TRIGGER,
             )
             if plan.action != "land":
                 return plan.message
@@ -144,7 +155,9 @@ class ReviewsMixin:
             return f"{self.display_name} could not land that review: {error}"
         except (OSError, StateCorruptionError) as error:
             return f"{self.display_name} could not record that merge request: {error}"
-        self._after_requested_merge(_landed_review(current))
+        self._after_requested_merge(
+            _landed_review(current, result, trigger=MERGE_REQUEST_TRIGGER)
+        )
         return _format_review_land_result(result)
 
     def _pr_auto_merge(self, chat_id: ConversationId, values: list[str]) -> str:
@@ -197,9 +210,28 @@ class ReviewsMixin:
             # The board must not keep asking for a merge that just happened.
             self.pending_merges.forget_review(landed.url)
             # A task waiting for the task that published it may start now.
+            # The outcome is also what makes the task's change authoritative
+            # completion evidence for evolve curation.
             self._record_review_outcome(landed.url, LANDED)
+            # A candidate's task: record the human-authorized promotion.
+            self._record_evolve_promotion(landed)
             self._mark_update_pending(landed)
             self._mark_library_repin_pending(landed)
+
+    def _after_pending_merge_landed(self, entry: PendingMerge, result: object) -> None:
+        """``_after_requested_merge`` for a review the pending-merge watcher landed."""
+
+        self._after_requested_merge(
+            LandedReview(
+                label=entry.label,
+                url=entry.url,
+                repository=entry.repository,
+                base_branch=entry.base_branch,
+                revision=_land_result_revision(result),
+                landed_at=_land_result_time(result),
+                trigger=entry.trigger or PENDING_MERGE_TRIGGER,
+            )
+        )
 
     # Library re-pin after a requested merge ---------------------------------
 
@@ -900,7 +932,8 @@ class ReviewsMixin:
                 self._after_requested_merge()
                 self._record_review_outcome(current.identity.url, LANDED)
                 return f"{label} is already merged."
-            plan = self.pending_merges.plan(chat_id, current, task_id=task_id)
+            trigger = f"{AUTO_MERGE_TRIGGER_PREFIX}:{policy}"
+            plan = self.pending_merges.plan(chat_id, current, task_id=task_id, trigger=trigger)
             _record_system_event(
                 "pr_auto_merge_requested",
                 self.root,
@@ -934,7 +967,7 @@ class ReviewsMixin:
             return f"{self.display_name} could not merge {label} automatically: {error}"
         except (OSError, StateCorruptionError) as error:
             return f"{self.display_name} could not record the merge of {label}: {error}"
-        self._after_requested_merge(_landed_review(current))
+        self._after_requested_merge(_landed_review(current, result, trigger=trigger))
         return f"Auto-merge: {_format_review_land_result(result)}"
 
 
@@ -1054,8 +1087,17 @@ def _repository_from_remote_url(url: str) -> str:
     return path if "/" in path else ""
 
 
-def _landed_review(record: ReviewRecord) -> LandedReview:
-    """What auto-update needs to know about a review Enoch just landed."""
+def _landed_review(
+    record: ReviewRecord,
+    result: object = None,
+    *,
+    trigger: str = "",
+) -> LandedReview:
+    """What auto-update and evolution need to know about a review Enoch just landed.
+
+    ``record`` is the review as inspected before landing; ``result`` is the
+    forge's land result, which carries the landed revision.
+    """
 
     metadata = record.identity.metadata
     number = metadata.get("number")
@@ -1067,7 +1109,24 @@ def _landed_review(record: ReviewRecord) -> LandedReview:
         url=url,
         repository=str(metadata.get("repository") or "").strip(),
         base_branch=str(metadata.get("base_branch") or "").strip(),
+        revision=_land_result_revision(result),
+        landed_at=_land_result_time(result),
+        trigger=trigger,
     )
+
+
+def _land_result_revision(result: object) -> str:
+    """The landed revision of a forge land result, or "" unless it reported landed."""
+
+    if not isinstance(result, ReviewLandResult) or result.status != LANDED:
+        return ""
+    return result.revision.id if result.revision is not None else ""
+
+
+def _land_result_time(result: object) -> str:
+    if not isinstance(result, ReviewLandResult) or result.status != LANDED:
+        return ""
+    return result.landed_at
 
 
 def _review_identity(reference: str) -> ReviewIdentity:
