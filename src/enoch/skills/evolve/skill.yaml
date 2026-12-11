@@ -1,5 +1,5 @@
 name: evolve
-version: 0.9.0
+version: 0.10.0
 summary: Turn semantic evidence into bounded, human-governed self-evolution.
 owner: Enoch
 status: active
@@ -23,6 +23,7 @@ permissions:
       - .enoch/artifacts/task_events.jsonl
       - .enoch/artifacts/evidence.jsonl
       - .enoch/artifacts/evidence_scans.jsonl
+      - .enoch/artifacts/evidence_syntheses.jsonl
       - .enoch/artifacts/evolve_events.jsonl
       - .enoch/evolve_brainstorm_schedule.json
       - .enoch/evolve_candidates.json
@@ -34,6 +35,7 @@ permissions:
       - .enoch/evolve_candidates.json
       - .enoch/artifacts/evidence.jsonl
       - .enoch/artifacts/evidence_scans.jsonl
+      - .enoch/artifacts/evidence_syntheses.jsonl
       - .enoch/artifacts/evolve_events.jsonl
       - .enoch/evolve_curations.jsonl
   git:

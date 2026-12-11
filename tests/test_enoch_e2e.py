@@ -324,7 +324,7 @@ class EnochEvolutionEndToEndTests(unittest.TestCase):
                 scan.evidence[0].id,
                 title="Prevent recurring worker failure",
             ),
-        )
+        ).created
         self.assertEqual(len(created), 1)
         experience = created[0]
         self.assertEqual(experience.evidence_source, "experience")
@@ -518,7 +518,7 @@ class EnochEvolutionEndToEndTests(unittest.TestCase):
                 scan.evidence[0].id,
                 title=text,
             ),
-        )
+        ).created
         self.assertEqual(len(created), 1)
         candidate_id = created[0].id
         self.assertEqual(get_evolve_candidate(candidate_id, self.instance).status, "candidate")

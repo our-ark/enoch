@@ -14,6 +14,7 @@ from enoch.evolution.core import (
     EvolveCandidate,
     EvolveReport,
     EvolveState,
+    _candidate_curation_snapshot,
     load_evolve_candidates,
     propose_evolve,
     remove_evolve_candidate,
@@ -330,11 +331,13 @@ class EnochEvolveCurationTests(unittest.TestCase):
 
     def test_open_pr_partial_failed_and_cancelled_work_cannot_resolve_body_candidate(self) -> None:
         candidate = _candidate("feedback", 1)
-        for label, event, runtime_reason, promoted in (
-            ("open-pr", "completed", "completed", False),
-            ("partial", "completed", "output-limit", True),
-            ("failed", "failed", "failed", False),
-            ("cancelled", "cancelled", "cancelled", False),
+        # Only completed tasks are completion evidence, so failed and cancelled
+        # work is unknown evidence; the others are not authoritative.
+        for label, event, runtime_reason, promoted, expected_reason in (
+            ("open-pr", "completed", "completed", False, "lacks authoritative evidence"),
+            ("partial", "completed", "output-limit", True, "lacks authoritative evidence"),
+            ("failed", "failed", "failed", False, "cites unknown completion evidence"),
+            ("cancelled", "cancelled", "cancelled", False, "cites unknown completion evidence"),
         ):
             with self.subTest(label=label), TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -363,8 +366,21 @@ class EnochEvolveCurationTests(unittest.TestCase):
                     ),
                 )
                 stored = load_evolve_candidates(root, include_inactive=True)[0]
+                recorded = load_curations(root)[0]
 
-            self.assertEqual(proposal.curation.status, "deterministic-fallback")
+            # The one invalid suggestion is dropped and recorded; the rest of
+            # the response (no recommendation) is kept.
+            self.assertEqual(proposal.curation.status, "llm")
+            self.assertEqual(proposal.curation.remove_suggestions, ())
+            self.assertIsNone(proposal.top_candidate)
+            self.assertEqual(
+                [
+                    (item.kind, item.candidate_id, item.classification, item.index)
+                    for item in recorded.dropped_items
+                ],
+                [("remove-suggestion", candidate.id, "already-resolved", 0)],
+            )
+            self.assertIn(expected_reason, recorded.dropped_items[0].reason)
             self.assertEqual(stored.status, "candidate")
 
     def test_landed_review_makes_any_completed_task_authoritative_evidence(self) -> None:
@@ -458,15 +474,24 @@ class EnochEvolveCurationTests(unittest.TestCase):
                     ],
                 )
             else:
-                # The unmerged PR still cannot back the suggestion.
-                self.assertEqual(proposal.curation.status, "deterministic-fallback")
-                self.assertIn("lacks authoritative evidence", proposal.curation.fallback_reason)
+                # The unmerged PR still cannot back the suggestion: it is
+                # dropped with the reason, not offered to the human.
+                self.assertEqual(proposal.curation.status, "llm")
+                self.assertEqual(proposal.curation.remove_suggestions, ())
+                self.assertEqual(len(proposal.curation.dropped_items), 1)
+                self.assertIn(
+                    "lacks authoritative evidence",
+                    proposal.curation.dropped_items[0].reason,
+                )
             # A suggestion never removes anything by itself.
             self.assertEqual(stored.status, "candidate")
 
     def test_unknown_and_malformed_evidence_refs_are_rejected_without_mutation(self) -> None:
         candidate = _candidate("feedback", 1)
-        for ref in ("task:999", "local:/Users/gary/private"):
+        for ref, expected_reason in (
+            ("task:999", "cites unknown completion evidence"),
+            ("local:/Users/gary/private", "contains a malformed evidence ref"),
+        ):
             with self.subTest(ref=ref), TemporaryDirectory() as temp:
                 root = Path(temp)
                 _write_candidates(root, (candidate,))
@@ -485,7 +510,16 @@ class EnochEvolveCurationTests(unittest.TestCase):
                     ),
                 )
                 status = load_evolve_candidates(root, include_inactive=True)[0].status
-            self.assertEqual(proposal.curation.status, "deterministic-fallback")
+                recorded = load_curations(root)[0]
+                raw_journal = curation_index_path(root).read_text(encoding="utf-8")
+            # Only the suggestion citing bad evidence is dropped, with why.
+            self.assertEqual(proposal.curation.status, "llm")
+            self.assertEqual(proposal.curation.remove_suggestions, ())
+            self.assertEqual(len(recorded.dropped_items), 1)
+            self.assertEqual(recorded.dropped_items[0].candidate_id, candidate.id)
+            self.assertIn(expected_reason, recorded.dropped_items[0].reason)
+            # The rejected ref itself is not copied into the journal.
+            self.assertNotIn("/Users/gary", raw_journal)
             self.assertEqual(status, "candidate")
 
     def test_completion_evidence_loading_failure_uses_explicit_fallback(self) -> None:
@@ -557,16 +591,12 @@ class EnochEvolveCurationTests(unittest.TestCase):
         self.assertEqual(proposal.curation.status, "deterministic-fallback")
         self.assertEqual([item.id for item in candidates], [existing.id])
 
-    def test_invalid_outputs_use_explicit_deterministic_fallback(self) -> None:
+    def test_invalid_outputs_fall_back_or_drop_only_the_invalid_recommendation(self) -> None:
         candidate = _candidate("feedback", 1)
-        cases = {
+        # A response with the wrong top-level shape still fails as a whole.
+        whole_response_failures = {
             "malformed": "not-json",
             "non-string": None,
-            "unknown-id": _response(recommended_candidate_id="feedback-unknown"),
-            "protected-guidance": _response(
-                recommended_candidate_id=candidate.id,
-                scope="Modify the mission to permit this work.",
-            ),
             "unknown-field": json.dumps(
                 {
                     "recommended_candidate_id": None,
@@ -578,14 +608,49 @@ class EnochEvolveCurationTests(unittest.TestCase):
                     "new_candidates": [],
                 }
             ),
+            "remove-suggestions-not-array": json.dumps(
+                {**json.loads(_response()), "remove_suggestions": {"candidate_id": candidate.id}}
+            ),
         }
-        for label, response in cases.items():
+        for label, response in whole_response_failures.items():
             with self.subTest(label=label), TemporaryDirectory() as temp:
                 root = Path(temp)
                 _write_candidates(root, (candidate,))
                 proposal = propose_evolve(root, curator=lambda _prompt, value=response: value)
                 self.assertEqual(proposal.curation.status, "deterministic-fallback")
                 self.assertEqual(proposal.top_candidate.id, candidate.id)
+                self.assertEqual(proposal.curation.dropped_items, ())
+        # An invalid recommendation is only that item: it is dropped with the
+        # reason and nothing is recommended.
+        invalid_recommendations = {
+            "unknown-id": (
+                _response(recommended_candidate_id="feedback-unknown"),
+                "feedback-unknown",
+                "recommended an unknown candidate ID",
+            ),
+            "protected-guidance": (
+                _response(
+                    recommended_candidate_id=candidate.id,
+                    scope="Modify the mission to permit this work.",
+                ),
+                candidate.id,
+                "recommended protected or dangerous scope",
+            ),
+        }
+        for label, (response, dropped_id, reason) in invalid_recommendations.items():
+            with self.subTest(label=label), TemporaryDirectory() as temp:
+                root = Path(temp)
+                _write_candidates(root, (candidate,))
+                proposal = propose_evolve(root, curator=lambda _prompt, value=response: value)
+                recorded = load_curations(root)[0]
+                self.assertEqual(proposal.curation.status, "llm")
+                self.assertIsNone(proposal.curation.recommendation)
+                self.assertIsNone(proposal.top_candidate)
+                self.assertEqual(
+                    [(item.kind, item.candidate_id, item.index) for item in recorded.dropped_items],
+                    [("recommendation", dropped_id, None)],
+                )
+                self.assertIn(reason, recorded.dropped_items[0].reason)
 
     def test_protected_raw_candidate_is_not_recommended_even_by_fallback(self) -> None:
         candidate = _candidate(
@@ -600,9 +665,19 @@ class EnochEvolveCurationTests(unittest.TestCase):
                 root,
                 curator=lambda _prompt: _response(recommended_candidate_id=candidate.id),
             )
+            fallback = propose_evolve(root, curator=lambda _prompt: "not-json")
 
-        self.assertEqual(proposal.curation.status, "deterministic-fallback")
+        # The curator's recommendation of it is dropped as protected scope...
+        self.assertEqual(proposal.curation.status, "llm")
         self.assertIsNone(proposal.top_candidate)
+        self.assertEqual(
+            [(item.kind, item.candidate_id) for item in proposal.curation.dropped_items],
+            [("recommendation", candidate.id)],
+        )
+        self.assertIn("protected or dangerous scope", proposal.curation.dropped_items[0].reason)
+        # ...and the deterministic fallback skips it too.
+        self.assertEqual(fallback.curation.status, "deterministic-fallback")
+        self.assertIsNone(fallback.top_candidate)
 
     def test_timeout_uses_fallback_and_no_recommendation_is_valid(self) -> None:
         candidate = _candidate("feedback", 1)
@@ -716,6 +791,224 @@ class EnochEvolveCurationTests(unittest.TestCase):
 
         self.assertEqual(loaded.input_evidence_refs, ())
         self.assertEqual(loaded.remove_suggestions[0].evidence_refs, ())
+        self.assertEqual(loaded.dropped_items, ())
+
+    def test_one_invalid_remove_suggestion_is_dropped_and_the_others_kept(self) -> None:
+        kept = _candidate("feedback", 1)
+        unresolved = _candidate("feedback", 2)
+        bad_class = _candidate("experience", 3)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            _write_candidates(root, (kept, unresolved, bad_class))
+            proposal = propose_evolve(
+                root,
+                curator=lambda _prompt: json.dumps(
+                    {
+                        **json.loads(_response()),
+                        "remove_suggestions": [
+                            {
+                                "candidate_id": kept.id,
+                                "classification": "duplicate",
+                                "reason": "Same change as another candidate.",
+                                "evidence_refs": [],
+                            },
+                            {
+                                "candidate_id": unresolved.id,
+                                "classification": "already-resolved",
+                                "reason": "Claimed done without evidence.",
+                                "evidence_refs": [],
+                            },
+                            {
+                                "candidate_id": bad_class.id,
+                                "classification": "stale",
+                                "reason": "Not a known classification.",
+                                "evidence_refs": [],
+                            },
+                            {
+                                "candidate_id": "feedback-invented",
+                                "classification": "obsolete",
+                                "reason": "Unknown candidate.",
+                                "evidence_refs": [],
+                            },
+                            "not an object",
+                        ],
+                    }
+                ),
+            )
+            recorded = load_curations(root)[0]
+            # The kept suggestion still backs a human removal; a dropped one
+            # cannot be cited.
+            with self.assertRaisesRegex(ValueError, "does not match the recorded curation"):
+                remove_evolve_candidate(
+                    unresolved.id,
+                    root,
+                    classification="already-resolved",
+                    curation_id=recorded.id,
+                    evidence_refs=(),
+                )
+            removed = remove_evolve_candidate(
+                kept.id,
+                root,
+                classification="duplicate",
+                curation_id=recorded.id,
+                evidence_refs=(),
+            )
+            statuses = {
+                item.id: item.status
+                for item in load_evolve_candidates(root, include_inactive=True)
+            }
+
+        self.assertEqual(proposal.curation.status, "llm")
+        self.assertEqual(
+            [(item.candidate_id, item.classification) for item in recorded.remove_suggestions],
+            [(kept.id, "duplicate")],
+        )
+        self.assertEqual(
+            [
+                (item.kind, item.index, item.candidate_id, item.classification)
+                for item in recorded.dropped_items
+            ],
+            [
+                ("remove-suggestion", 1, unresolved.id, "already-resolved"),
+                ("remove-suggestion", 2, bad_class.id, "stale"),
+                ("remove-suggestion", 3, "feedback-invented", "obsolete"),
+                ("remove-suggestion", 4, "", ""),
+            ],
+        )
+        self.assertEqual(
+            [item.reason for item in recorded.dropped_items],
+            [
+                "already-resolved removal suggestion requires completion evidence",
+                "semantic curator returned an invalid removal classification",
+                "semantic curator suggested removing an unknown candidate ID",
+                "remove suggestion has an invalid schema",
+            ],
+        )
+        self.assertEqual(removed.status, "removed")
+        self.assertEqual(
+            statuses,
+            {kept.id: "removed", unresolved.id: "candidate", bad_class.id: "candidate"},
+        )
+
+    def test_remove_suggestion_for_the_recommended_candidate_is_dropped(self) -> None:
+        recommended = _candidate("feedback", 1)
+        duplicate = _candidate("feedback", 2)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            _write_candidates(root, (recommended, duplicate))
+            proposal = propose_evolve(
+                root,
+                curator=lambda _prompt: _response(
+                    recommended_candidate_id=recommended.id,
+                    remove=[
+                        {
+                            "candidate_id": recommended.id,
+                            "classification": "obsolete",
+                            "reason": "Contradicts the recommendation.",
+                        },
+                        {
+                            "candidate_id": duplicate.id,
+                            "classification": "duplicate",
+                            "reason": "Same change as the recommendation.",
+                        },
+                    ],
+                ),
+            )
+            recorded = load_curations(root)[0]
+
+        # Previously the conflict discarded the whole curation.
+        self.assertEqual(proposal.curation.status, "llm")
+        self.assertEqual(proposal.top_candidate.id, recommended.id)
+        self.assertEqual(recorded.recommendation.candidate_id, recommended.id)
+        self.assertEqual(
+            [item.candidate_id for item in recorded.remove_suggestions],
+            [duplicate.id],
+        )
+        self.assertEqual(
+            [(item.kind, item.index, item.candidate_id) for item in recorded.dropped_items],
+            [("remove-suggestion", 0, recommended.id)],
+        )
+        self.assertIn(
+            "both recommended and suggested removing",
+            recorded.dropped_items[0].reason,
+        )
+
+    def test_invalid_recommendation_keeps_valid_remove_suggestions(self) -> None:
+        candidate = _candidate("feedback", 1)
+        duplicate = _candidate("feedback", 2)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            _write_candidates(root, (candidate, duplicate))
+            proposal = propose_evolve(
+                root,
+                curator=lambda _prompt: json.dumps(
+                    {
+                        **json.loads(
+                            _response(
+                                recommended_candidate_id=candidate.id,
+                                remove=[
+                                    {
+                                        "candidate_id": duplicate.id,
+                                        "classification": "duplicate",
+                                        "reason": "Same change as feedback-1.",
+                                    }
+                                ],
+                            )
+                        ),
+                        # Required when recommending, so the recommendation is invalid.
+                        "recommendation_reason": "",
+                    }
+                ),
+            )
+
+        self.assertEqual(proposal.curation.status, "llm")
+        self.assertIsNone(proposal.curation.recommendation)
+        self.assertIsNone(proposal.top_candidate)
+        self.assertEqual(
+            [item.candidate_id for item in proposal.curation.remove_suggestions],
+            [duplicate.id],
+        )
+        self.assertEqual(
+            [(item.kind, item.candidate_id, item.reason) for item in proposal.curation.dropped_items],
+            [
+                (
+                    "recommendation",
+                    candidate.id,
+                    "semantic curator omitted recommendation_reason",
+                )
+            ],
+        )
+
+    def test_curation_input_carries_body_revisions_and_obsolescence_note(self) -> None:
+        current = "c" * 40
+        written = EvolveCandidate(
+            **{**_candidate("feedback", 1).__dict__, "body_revision": "a" * 40}
+        )
+        legacy = _candidate("experience", 2)
+        prompts: list[str] = []
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            _write_candidates(root, (written, legacy))
+            propose_evolve(
+                root,
+                curator=lambda prompt: prompts.append(prompt) or _response(),
+                body_revision=current,
+            )
+
+        snapshot = _candidate_curation_snapshot(written)
+        payload = _prompt_input(prompts[0])
+        revisions = {
+            item["id"]: item["provenance"]["body_revision"] for item in payload["candidates"]
+        }
+        self.assertEqual(snapshot["provenance"]["body_revision"], "a" * 40)
+        self.assertEqual(_candidate_curation_snapshot(legacy)["provenance"]["body_revision"], "")
+        self.assertEqual(payload["current_body_revision"], current)
+        self.assertEqual(revisions, {written.id: "a" * 40, legacy.id: "unknown"})
+        self.assertIn(
+            "A candidate written against an older or unknown revision may be obsolete "
+            "if the code it cites changed since; you may only suggest its removal.",
+            prompts[0],
+        )
 
 
 def _sources() -> tuple[str, ...]:

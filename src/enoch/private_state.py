@@ -142,7 +142,7 @@ STATE_FILE_SCHEMAS = (
     ),
     StateFileSchema(
         "evolve_candidates.json",
-        8,
+        9,
         (("candidates", []),),
         (("candidates", (list,)),),
     ),

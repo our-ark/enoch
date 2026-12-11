@@ -34,10 +34,12 @@ from enoch.evolution.core import (
     set_evolve_schedule,
     set_evolve_theme,
 )
+from enoch.evolution.evidence import load_evidence_syntheses
 from enoch.evolution.sources.experience import load_experience_records, record_task_experience
 from enoch.evolution.events import load_evolve_events
 from enoch.git_tools import GitError
 from our_ark_provider_kit import (
+    AuthoritativeBase,
     BranchlessRepositoryFixture,
     IndependentReviewFixture,
     RepositoryRevision,
@@ -2764,6 +2766,113 @@ class EnochTelegramTests(unittest.TestCase):
         self.assertTrue(
             any(ref.startswith("evidence:evidence-") for ref in events[-1].evidence_refs)
         )
+
+    def test_propose_records_body_revision_and_keeps_valid_llm_items(self) -> None:
+        revision = "0123456789abcdef0123456789abcdef01234567"
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            _add_feedback_evolve_candidate(root, "add bounded curation coverage")
+            evidence_id = _add_active_feedback_evidence(root, "Explain retries in failure replies.")
+            synthesis_item = {
+                "evidence_ids": [evidence_id],
+                "title": "Explain retries in failure replies",
+                "rationale": "The human asked how to retry failed tasks.",
+                "proposed_change": "Add a retry hint to task failure replies.",
+                "expected_benefit": "Fewer repeated questions.",
+                "risk": "Slightly longer replies.",
+                "test_plan": "Add a focused reply formatting test.",
+            }
+            responses = {
+                "candidate-synthesis": json.dumps(
+                    [synthesis_item, {**synthesis_item, "evidence_ids": ["evidence-invented"]}]
+                ),
+                "candidate-curation": json.dumps(
+                    {
+                        "recommended_candidate_id": "feedback-1",
+                        "recommendation_reason": "This is the clearest bounded change.",
+                        "scope_guidance": "Limit the work to curation tests.",
+                        "risk_guidance": "Avoid broad refactors.",
+                        "test_plan_guidance": "Run focused tests.",
+                        "remove_suggestions": [
+                            {
+                                "candidate_id": "feedback-1",
+                                "classification": "obsolete",
+                                "reason": "Written against code that changed since.",
+                                "evidence_refs": [],
+                            }
+                        ],
+                    }
+                ),
+            }
+            prompts: dict[str, str] = {}
+
+            def respond(_chat_id: object, prompt: str, *, phase: str) -> str:
+                prompts[phase] = prompt
+                return responses[phase]
+
+            client = FakeTelegramClient(allowed_chat_id=42)
+            bot = EnochApplication(load_identity(), root, client)
+            with patch.object(
+                bot.repository,
+                "authoritative_base",
+                return_value=AuthoritativeBase(RepositoryRevision(revision), name="main"),
+            ), patch.object(bot, "_respond_isolated_evidence_turn", side_effect=respond):
+                _handle_update(bot, _message_update(chat_id=42, text="/evolve propose"))
+                created = [
+                    candidate
+                    for candidate in load_evolve_candidates(root)
+                    if candidate.id != "feedback-1"
+                ]
+                _handle_update(
+                    bot,
+                    _message_update(update_id=2, chat_id=42, text="/evolve candidates"),
+                )
+                _handle_update(
+                    bot,
+                    _message_update(
+                        update_id=3,
+                        chat_id=42,
+                        text=f"/evolve approve {created[0].id}",
+                    ),
+                )
+            syntheses = load_evidence_syntheses(root)
+            queued = task_queue_status(root)
+
+        reply = client.sent[0][1]
+        curation_input = json.loads(prompts["candidate-curation"].split("Curation input: ", 1)[1])
+        self.assertEqual(set(prompts), {"candidate-synthesis", "candidate-curation"})
+        # The new candidate records main at creation; the legacy one is unknown.
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].body_revision, revision)
+        self.assertEqual(syntheses[-1].body_revision, revision)
+        self.assertEqual(curation_input["current_body_revision"], revision)
+        self.assertEqual(
+            {
+                item["id"]: item["provenance"]["body_revision"]
+                for item in curation_input["candidates"]
+            },
+            {created[0].id: revision, "feedback-1": "unknown"},
+        )
+        # One bad item of each response is dropped; the valid ones are kept.
+        self.assertIn("Evidence synthesis added 1 candidate(s).", reply)
+        self.assertIn("Evidence synthesis dropped 1 invalid candidate(s)", reply)
+        self.assertIn("LLM recommended candidate:", reply)
+        self.assertIn("feedback-1 [candidate feedback]", reply)
+        self.assertIn("  Body revision when written: unknown", reply)
+        self.assertIn("Curation dropped 1 invalid item(s) and kept the valid ones:", reply)
+        self.assertIn(
+            "- remove suggestion feedback-1 [obsolete]: semantic curator both recommended "
+            "and suggested removing this candidate",
+            reply,
+        )
+        self.assertNotIn("LLM remove suggestions", reply)
+        self.assertEqual(
+            [(item.index, item.reason) for item in syntheses[-1].dropped],
+            [(1, "evidence candidate references unknown evidence")],
+        )
+        self.assertIn("  Body revision when written: 0123456789ab", client.sent[1][1])
+        self.assertIn(f"Body revision when written: {revision}", queued.pending[0].text)
+        self.assertIn(f"Body revision when written: {revision}", queued.pending[0].context)
 
     def test_repeated_proposal_marks_previous_one_no_action(self) -> None:
         with TemporaryDirectory() as temp:
@@ -5716,6 +5825,39 @@ def _add_feedback_evolve_candidate(
     )
     path.write_text(json.dumps(raw), encoding="utf-8")
     return candidate_id
+
+
+def _add_active_feedback_evidence(root: Path, message: str) -> str:
+    """Append one unlinked feedback evidence item and return its ID."""
+
+    digest = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    evidence_id = f"evidence-{digest[:16]}"
+    path = root / ".enoch" / "artifacts" / "evidence.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "id": evidence_id,
+                    "source": "feedback",
+                    "observation": message,
+                    "evidence_type": "explicit feedback",
+                    "affected_area": "Enoch workflow",
+                    "desired_outcome": message,
+                    "confidence": 1.0,
+                    "explicit": True,
+                    "evidence_refs": [f"conversation:fixture-{digest[:16]}"],
+                    "created_at": "2026-07-18T00:00:00+00:00",
+                    "updated_at": "2026-07-18T00:00:00+00:00",
+                    "status": "active",
+                    "candidate_ids": [],
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+    return evidence_id
 
 
 class FakeTelegramClient:
