@@ -78,6 +78,15 @@ artifacts, and completed stages from chat presentation text. Publication
 persists `validated`, `captured`, and `review_published` stages with opaque
 workspace, revision, and review identities.
 
+Every direct-work task result ends with one `Task outcome:` block that states
+three independent facts on separate lines: files still uncommitted in the task
+workspace, whether the task branch has commits beyond its base, and what the
+instance's own publish step did (published, recorded locally, failed, withheld,
+or nothing to publish). A worker that commits and opens its own review reads as
+a committed branch the instance did not publish, never as "no files changed";
+that review is attributed to the task only after it is verified against the
+task branch.
+
 If review publication or workspace cleanup fails, the task retains its
 workspace, captured revision, review evidence, and last completed stage.
 Automatic retry resumes at that boundary instead of running the coding agent

@@ -7,6 +7,11 @@ import time
 from typing import Callable, Protocol
 
 from enoch.app.activity import record_direct_action
+from enoch.app.completion_status import (
+    CompletionStatus,
+    ReviewOutcome,
+    format_completion_status,
+)
 from enoch.app.effects import DaemonEffectFence
 from enoch.app.execution_context import (
     CURRENT_TASK_ID,
@@ -63,6 +68,7 @@ from enoch.providers.contracts import (
     RuntimeExecutionControl,
     RuntimeResult,
     UnsupportedProviderFeature,
+    WorkingCopyState,
     require_repository_features,
 )
 from enoch.providers.forge import feature_title
@@ -385,6 +391,10 @@ class TaskWorkflow:
             )
 
         parts = [branch_note, result or f"{app.display_name} completed the requested work.", memory_note]
+
+        def outcome_status(status: CompletionStatus) -> str:
+            return format_completion_status(status, display_name=app.display_name)
+
         if not action_files:
             try:
                 cleanup = app.effect_fence.run_authorized(
@@ -397,10 +407,10 @@ class TaskWorkflow:
                     task_id=CURRENT_TASK_ID.get(),
                     force=True,
                 )
-                parts.append("No files changed.")
                 parts.append(cleanup)
             except (RepositoryProviderError, VcsError) as error:
                 parts.append(f"{app.display_name} could not clean up the task workspace: {error}")
+            parts.append(outcome_status(workspace_completion_status(task_worktree, action_state)))
             return WorkOutcome.completed(
                 "\n\n".join(part for part in parts if part),
                 completed_stages=("edited",),
@@ -445,7 +455,8 @@ class TaskWorkflow:
                     repair_prompt=validation_repair_prompt(doctor, repair_count, repair_limit),
                 )
                 parts.extend([f"Validation repair {repair_count}:\n{repaired}", note])
-                action_files = tuple(sorted(app.repository.inspect_working_copy(work_root).changed_paths))
+                action_state = app.repository.inspect_working_copy(work_root)
+                action_files = tuple(sorted(action_state.changed_paths))
             except (AgentRuntimeCancelled, AgentRuntimeTimedOut, AgentRuntimeAccessUnavailable,
                     CapabilityAuthorizationError):
                 raise
@@ -455,11 +466,13 @@ class TaskWorkflow:
                 parts.append(f"Automatic validation repair could not continue: {error}")
                 break
         if not doctor.passed:
-            parts.append(
-                f"I did not publish a review because doctor failed after {repair_count} "
-                f"automatic repair attempt(s). Task workspace "
-                f"{work_root} was preserved for inspection."
-            )
+            parts.extend([
+                f"Task workspace {work_root} was preserved for inspection.",
+                outcome_status(workspace_completion_status(
+                    task_worktree, action_state, review="withheld",
+                    detail=f"doctor failed after {repair_count} automatic repair attempt(s)",
+                )),
+            ])
             return WorkOutcome.failure(
                 "\n\n".join(part for part in parts if part),
                 code="validation_failed",
@@ -469,9 +482,15 @@ class TaskWorkflow:
             )
 
         if not action_files:
+            parts.extend([
+                "The task workspace was preserved.",
+                outcome_status(workspace_completion_status(
+                    task_worktree, action_state, review="withheld",
+                    detail="validation repair left no uncommitted changes to capture",
+                )),
+            ])
             return WorkOutcome.failure(
-                "\n\n".join(part for part in [*parts,
-                    "Validation repair left no task changes to publish; the workspace was preserved."] if part),
+                "\n\n".join(part for part in parts if part),
                 code="validation_failed", completed_stages=("edited",),
             )
         app._raise_if_current_task_cancelled()
@@ -487,10 +506,13 @@ class TaskWorkflow:
             )
         )
         app._raise_if_current_task_cancelled()
+        status = outcome_status(
+            publication_completion_status(task_worktree, action_state, publish_outcome)
+        )
         return replace(
             publish_outcome,
             message="\n\n".join(
-                part for part in [*parts, publish_outcome.message] if part
+                part for part in [*parts, publish_outcome.message, status] if part
             ),
             completed_stages=tuple(
                 dict.fromkeys(("edited", "validated", *publish_outcome.completed_stages))
@@ -1232,6 +1254,71 @@ def coerce_work_outcome(value: WorkOutcome | str) -> WorkOutcome:
             retryable=failure.retryable,
         )
     return WorkOutcome.completed(message)
+
+
+def task_branch_moved(task_worktree: TaskWorktree, head: RepositoryRevision) -> bool | None:
+    """Whether ``head`` is past the task branch's base; None when that is unknown."""
+
+    workspace = task_worktree.repository_workspace
+    if workspace is None:
+        return None
+    if head.id != workspace.base_revision.id:
+        return True
+    # A resumed workspace reports its current revision as its base, so an
+    # earlier attempt's commits are invisible here.
+    return False if task_worktree.created else None
+
+
+def workspace_completion_status(
+    task_worktree: TaskWorktree,
+    state: WorkingCopyState,
+    *,
+    review: ReviewOutcome = "not_attempted",
+    detail: str = "",
+) -> CompletionStatus:
+    """Completion status read from the task workspace itself."""
+
+    moved = task_branch_moved(task_worktree, state.revision)
+    return CompletionStatus(
+        branch=task_worktree.workspace_id,
+        uncommitted=tuple(sorted(state.changed_paths)),
+        branch_moved=moved,
+        head=state.revision.id if moved else "",
+        review=review,
+        detail=detail,
+    )
+
+
+def publication_completion_status(
+    task_worktree: TaskWorktree,
+    state: WorkingCopyState,
+    outcome: WorkOutcome,
+) -> CompletionStatus:
+    """Completion status after the publish step, from its structured outcome.
+
+    ``state`` is the workspace before publishing; a captured revision
+    replaces its uncommitted files with a commit on the task branch.
+    """
+
+    review: ReviewOutcome
+    if "review_published" in outcome.completed_stages:
+        # Published even when a later handoff step failed.
+        review = "published"
+    elif outcome.failed:
+        review = "failed"
+    elif "captured" in outcome.completed_stages:
+        review = "local"
+    else:
+        # Claim no publication the outcome's stages do not show.
+        review = "not_attempted"
+    status = replace(
+        workspace_completion_status(task_worktree, state, review=review),
+        review_url=outcome.review_url,
+        detail=outcome.code if review == "failed" else "",
+    )
+    if "captured" in outcome.completed_stages and outcome.revision_id:
+        status = replace(status, uncommitted=(), branch_moved=True, head=outcome.revision_id)
+    return status
 
 
 def work_request_with_context(request: str, context: str) -> str:
