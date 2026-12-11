@@ -221,7 +221,11 @@ class ValidationRepairTests(unittest.TestCase):
             with patch('enoch.app.core.run_immune_system', side_effect=[doctor_result(), doctor_result(passed=True)]):
                 result = self.run_task(app)
             self.assertEqual(result.failure_code, 'validation_failed')
-            self.assertIn('no task changes to publish', result.result)
+            self.assertIn(
+                '- Review: not published; validation repair left no uncommitted changes to capture',
+                result.result,
+            )
+            self.assertIn('The task workspace was preserved.', result.result)
             self.assertFalse(review.reviews)
 
     def test_repair_runtime_error_keeps_doctor_evidence_and_stops(self):
