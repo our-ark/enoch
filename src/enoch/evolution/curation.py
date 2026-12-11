@@ -11,6 +11,7 @@ from enoch.evolution.events import load_evolve_events
 from enoch.memory.paths import clean_text, now as current_time
 from enoch.paths import artifact_path, artifact_read_paths
 from enoch.tasks.events import TaskEvent, load_recent_task_outcomes
+from enoch.tasks.queue import landed_task_reviews
 
 
 SCHEMA_VERSION = 3
@@ -255,12 +256,23 @@ def recent_completion_evidence(
     root: Path | None = None,
     *,
     limit: int = DEFAULT_COMPLETION_EVIDENCE_LIMIT,
+    authoritative_repository: str = "",
 ) -> tuple[dict[str, object], ...]:
-    """Build bounded, redacted completion evidence from structured journals."""
+    """Build bounded, redacted completion evidence from structured journals.
+
+    A completed task's body change is authoritative when a human-promoted
+    evolve event records its landed revision, or when every review it
+    published on ``authoritative_repository`` (``owner/name``) has landed
+    according to the task queue's durable review outcomes. The second rule
+    applies to any task, linked to a candidate or not, including reviews that
+    landed before this ran. Without ``authoritative_repository`` only
+    promotions count.
+    """
     if limit <= 0:
         return ()
     snapshots = tuple(candidates)
     outcomes = load_recent_task_outcomes(root, limit=max(limit * 4, limit))
+    landed_by_task = landed_task_reviews(root, repository=authoritative_repository)
     lifecycle = load_evolve_events(root)
     promoted_by_task = {
         event.task_id: event
@@ -284,6 +296,7 @@ def recent_completion_evidence(
                 snapshots,
                 promoted=promoted,
                 adopted=adopted,
+                landed_reviews=landed_by_task.get(outcome.task_id, ()),
             )
         )
     return tuple(evidence[-limit:])
@@ -444,10 +457,13 @@ def _completion_evidence_payload(
     *,
     promoted: object | None,
     adopted: object | None,
+    landed_reviews: tuple[str, ...] = (),
 ) -> dict[str, object]:
+    landed_urls = _safe_pr_urls(landed_reviews)
     pr_urls = _safe_pr_urls(
         (
             *outcome.pr_urls,
+            *landed_urls,
             str(getattr(promoted, "pr_url", "") or ""),
         )
     )
@@ -465,7 +481,7 @@ def _completion_evidence_payload(
     if partial:
         completion_kind = "partial"
         authority = "none"
-    elif promoted is not None and merge_commit:
+    elif (promoted is not None and merge_commit) or landed_urls:
         completion_kind = "authoritative-body-change"
         authority = "authoritative-body"
     elif body_change:

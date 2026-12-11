@@ -74,6 +74,18 @@ size. This also catches up after restart. `/evolve scan` forces and drains
 unprocessed batches even below the threshold. `/evolve propose` and scheduled
 evolve checks also force and drain both sources before selection.
 
+Threshold scans back off per source. After a failed scan of a source (forced
+or threshold), its next threshold scan waits 5 minutes after the last failure,
+then 30 minutes after a second failure in a row, 2 hours after a third, and 6
+hours after any further failure. One completed scan of that source resets the
+back-off. The failure streak is read from `evidence_scans.jsonl`, so it
+survives restarts. While agent runtime access is known to be unavailable (tasks
+are paused waiting for it to return), no threshold scan runs. Forced scans
+(`/evolve scan`, `/evolve propose`, scheduled checks) ignore the back-off and
+run immediately. When a source's third scan in a row fails, Enoch tells the
+human once, with the source and the last error; later retries of the same
+streak stay quiet. A failed batch still stays pending and is retried first.
+
 ## Evidence storage
 
 Evidence settings are stored in `.enoch/evidence.json`.
@@ -163,6 +175,16 @@ item as duplicate, superseded, obsolete, already resolved, context-only, or not
 actionable. It cannot invent candidates, approve, queue, remove, merge, deploy,
 change permissions, or mutate mission or identity.
 
+The curator also sees recent completed tasks. Already-resolved and superseded
+suggestions about a body change must cite a task labelled
+`authoritative-body`. A completed task gets that label when every PR it
+published on Enoch's own repository has landed, according to the task queue's
+recorded review outcomes, or when a `promoted` event records its landed
+revision. This applies to any task, whether or not it came from a candidate,
+because ordinary work can resolve a candidate. PRs that landed before this rule
+existed count too when their outcome was recorded. Open, unmerged, partial,
+failed, cancelled, and regressed work never gets the label.
+
 Curations are appended to `.enoch/evolve_curations.jsonl`. Candidates are
 stored in `.enoch/evolve_candidates.json`, and proposal, decision, and handoff
 events are appended to `.enoch/artifacts/evolve_events.jsonl`.
@@ -177,9 +199,32 @@ Candidates have only a decision lifecycle:
 
 Approval copies the full candidate context and provenance into the task and
 records an immutable candidate-to-task link. The task then exclusively owns
-execution, retries, worktrees, commits, reviews, and outcomes. Use `/tasks` and
+execution, retries, worktrees, commits, reviews, and outcomes. Use `/queue` and
 `/task retry <task_id>` after handoff. `/evolve candidates` shows only active
 candidates; `/evolve candidates all` includes the archive.
+
+## Merge outcomes
+
+Enoch merges a PR only under a human's authority: an explicit merge request
+(`/pr merge` or the natural-language form), a task's `--merge=auto`, or the
+human's `/pr auto-merge on` setting. Each landing records a `landed` outcome on
+the task that published the PR. That outcome is the durable merge record used
+for completion evidence (see Recommendation).
+
+When the landed PR belongs to a candidate's task and went into the
+authoritative branch, Enoch also appends a `promoted` event to
+`evolve_events.jsonl` (recording mode `realtime`). It records actor `human`,
+the landed merge commit, the branch, the land time, and the authorization path
+as the trigger: `/pr merge`, `pr-auto-merge:auto` (the task's `--merge=auto`),
+`pr-auto-merge:setting` (the `/pr auto-merge` setting), or `pending-merge` for
+a merge requested before triggers were stored. A PR merged outside Enoch gets
+the `landed` outcome but no `promoted` event, because Enoch cannot tell who
+authorized it.
+
+Enoch does not record `adopted` yet. After a merge, auto-update knows the
+revision it checked out and whether doctor passed. It does not know which tasks
+or candidates that revision covers, though, and the new code runs only after
+the deferred restart.
 
 ## Commands
 

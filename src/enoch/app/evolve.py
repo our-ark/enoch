@@ -8,6 +8,7 @@ imports this module, so this module must not import enoch.app.core.
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 from enoch.channel import provider_label
 from enoch.cron import parse_cron_interval
@@ -44,10 +45,15 @@ from enoch.evolution.core import (
 )
 from enoch.evolution.evidence import (
     EVIDENCE_SOURCES,
+    SCAN_FAILURE_NOTICE_COUNT,
+    THRESHOLD_SCAN_BACKOFF,
     EvidenceError,
+    EvidenceScanFailures,
     EvidenceScanResult,
+    evidence_scan_failures,
     save_evidence_batch_size,
     scan_evidence,
+    threshold_scan_backoff,
 )
 from enoch.evolution.curation import (
     REMOVE_CLASSIFICATIONS,
@@ -59,13 +65,18 @@ from enoch.evolution.events import (
     EvolveEvent,
     close_open_proposals,
     latest_open_proposal_id,
+    linked_proposal_id,
+    load_evolve_events,
     record_evolve_event,
 )
-from enoch.memory.paths import clean_text
+from enoch.memory.paths import clean_text, now as current_time
 from enoch.providers.contracts import AgentRuntimeError, ConversationId
 from enoch.providers.authorization import CapabilityAuthorizationError
 from enoch.skills import SkillsError, load_agent_skills
 from enoch.tasks.queue import TaskJob
+from enoch.app.activity import record_system_event as _record_system_event
+from enoch.app.auto_update import LandedReview
+from enoch.app.epoch import StaleDaemonEpoch
 from enoch.app.execution_context import event_idempotency_key as _event_idempotency_key
 from enoch.app.parsing import unquote_schedule_text as _unquote_schedule_text
 from enoch.app.presentation import evolve_usage as _evolve_usage
@@ -333,6 +344,7 @@ class EvolveMixin:
         completed_work = recent_completion_evidence(
             candidate_context,
             self.root,
+            authoritative_repository=self._authoritative_repository(),
         )
         request = prepare_brainstorm_request(
             theme,
@@ -455,6 +467,8 @@ class EvolveMixin:
                 prompt,
                 phase="candidate-curation",
             ),
+            # Tasks whose PRs landed here count as authoritative evidence.
+            authoritative_repository=self._authoritative_repository(),
         )
         proposal = replace(
             proposal,
@@ -624,9 +638,107 @@ class EvolveMixin:
         return (
             f"Approved evolve candidate {candidate.id} and handed it off to "
             f"task #{job.id}.\n"
-            f"Use /tasks to follow it and /task retry {job.id} if it fails.\n\n"
+            f"Use /queue to follow it and /task retry {job.id} if it fails.\n\n"
             + "\n".join(_format_evolve_candidate(candidate))
         )
+
+    def _record_evolve_promotion(self, landed: LandedReview) -> EvolveEvent | None:
+        """Record ``promoted`` when a candidate's task review landed on the authoritative branch.
+
+        Called after every merge Enoch performs. Each one is human-authorized
+        (``landed.trigger``: an explicit merge request or the human's PR
+        auto-merge policy), so the event actor is human. Reviews of tasks
+        without a candidate are skipped: their landed review outcome already
+        makes them authoritative completion evidence. Without the landed
+        revision from the forge nothing is recorded. ``adopted`` is not
+        recorded here. Never raises: the merge already happened.
+        """
+
+        try:
+            if not landed.url or not self._lands_on_authoritative_branch(landed):
+                return None
+            task_id = self._task_for_review(landed.url)
+            job = self.workflow.find(task_id) if task_id else None
+            candidate_id = clean_text(job.candidate_id) if job is not None else ""
+            if not candidate_id:
+                return None
+            details: dict[str, object] = {
+                "task_id": task_id,
+                "candidate_id": candidate_id,
+                "review": landed.url,
+                "trigger": landed.trigger,
+            }
+            if not landed.revision:
+                _record_system_event(
+                    "evolve_promotion_skipped",
+                    self.root,
+                    details={**details, "reason": "landed-revision-unknown"},
+                )
+                return None
+            candidate = next(
+                (
+                    item
+                    for item in load_evolve_candidates(self.root, include_inactive=True)
+                    if item.id == candidate_id
+                ),
+                None,
+            )
+            if candidate is None:
+                _record_system_event(
+                    "evolve_promotion_skipped",
+                    self.root,
+                    details={**details, "reason": "candidate-not-found"},
+                )
+                return None
+            if any(
+                event.event == "promoted" and event.revision_id == landed.revision
+                for event in load_evolve_events(self.root, task_id=task_id)
+            ):
+                return None
+            branch = landed.base_branch or self._authoritative_branch_name()
+            state = load_evolve_state(self.root)
+            event = record_evolve_event(
+                "promoted",
+                self.root,
+                event_actor="human",
+                trigger=landed.trigger or "requested-merge",
+                mode=state.mode,
+                theme=state.theme,
+                candidate=candidate,
+                task_id=task_id,
+                approval_actor="human",
+                reason=f"{landed.label} landed on {branch}.",
+                proposal_id=linked_proposal_id(
+                    self.root,
+                    candidate_id=candidate.id,
+                    task_id=task_id,
+                ),
+                review_id=landed.url,
+                review_urls=(landed.url,),
+                # The forge landed the review on the authoritative branch, so
+                # its landed revision is on that branch.
+                revision_id=landed.revision,
+                authoritative_revision_id=landed.revision,
+                authoritative_name=branch,
+                promoted_at=landed.landed_at or current_time(),
+                recording_mode="realtime",
+            )
+        except StaleDaemonEpoch:
+            raise
+        except Exception as error:  # noqa: BLE001 - the merge already happened
+            _record_system_event(
+                "evolve_promotion_failed",
+                self.root,
+                status="failed",
+                details={"review": landed.url, "error": str(error)},
+            )
+            return None
+        _record_system_event(
+            "evolve_promoted",
+            self.root,
+            details={**details, "revision": landed.revision, "event_id": event.id},
+        )
+        return event
 
     def _evolve_schedule(self, argument: str) -> str:
         text = _unquote_schedule_text(argument)
@@ -750,6 +862,8 @@ class EvolveMixin:
                     reason=reason,
                 )
                 results.append(result)
+                if result.status == "failed":
+                    self._notify_repeated_scan_failures(evidence_source)
                 if (
                     not drain
                     or result.status != "completed"
@@ -759,6 +873,13 @@ class EvolveMixin:
         return tuple(results)
 
     def _run_due_evidence_scans(self) -> tuple[EvidenceScanResult, ...]:
+        """Threshold scans from the daemon loop; forced scans do not come here.
+
+        Skipped entirely while agent runtime access is known to be unavailable.
+        A source whose scans keep failing waits ``threshold_scan_backoff``
+        after its last failure; a completed scan resets that.
+        """
+
         if load_evolve_state(self.root).mode == MODE_DISABLED:
             return ()
         chat_id = _allowed_conversation_id(self.client)
@@ -766,11 +887,75 @@ class EvolveMixin:
             return ()
         if self._task_worker is not None and self._task_worker.is_alive():
             return ()
-        return self._scan_evidence_sources(
-            chat_id,
-            source="all",
-            force=False,
-            reason="threshold",
+        if self._runtime_access_known_unavailable():
+            return ()
+        failures = evidence_scan_failures(self.root)
+        now = _utc_now()
+        results: list[EvidenceScanResult] = []
+        for source in ("feedback", "experience"):
+            retry_at = failures[source].retry_at
+            if retry_at is not None and now < retry_at:
+                continue
+            results.extend(
+                self._scan_evidence_sources(
+                    chat_id,
+                    source=source,
+                    force=False,
+                    reason="threshold",
+                )
+            )
+        return tuple(results)
+
+    def _runtime_access_known_unavailable(self) -> bool:
+        """Whether tasks are paused until agent runtime access returns.
+
+        enoch.runtime_access keeps a next check time exactly while such a
+        pause cycle is open. Unknown state counts as available.
+        """
+
+        resumer = getattr(self, "runtime_access", None)
+        try:
+            return resumer is not None and resumer.next_check_at() is not None
+        except StaleDaemonEpoch:
+            raise
+        except Exception:  # noqa: BLE001 - unreadable state must not stop the loop
+            return False
+
+    def _notify_repeated_scan_failures(self, source: str) -> None:
+        """Tell the human once when scans of ``source`` failed several times in a row.
+
+        Sent at the failure that makes the streak reach
+        ``SCAN_FAILURE_NOTICE_COUNT``, so later retries of the same streak stay
+        quiet, also after a restart; a completed scan starts a new streak.
+        Never raises.
+        """
+
+        try:
+            streak = evidence_scan_failures(self.root).get(source)
+            if streak is None or streak.count != SCAN_FAILURE_NOTICE_COUNT:
+                return
+            chat_id = _allowed_conversation_id(self.client)
+            if chat_id is None:
+                return
+            key = f"evolve-scan-failures:{source}:{streak.first_scan_id}"
+            notified = self.__dict__.setdefault("_scan_failure_notices", set())
+            if key in notified:
+                return
+            notified.add(key)
+            error = self._safe_send_message(
+                chat_id,
+                _scan_failure_notice(streak),
+                notification_key=key,
+            )
+        except StaleDaemonEpoch:
+            raise
+        except Exception as failure:  # noqa: BLE001 - scanning must continue
+            error = str(failure) or failure.__class__.__name__
+        _record_system_event(
+            "evidence_scan_failure_notice",
+            self.root,
+            status="failed" if error else "ok",
+            details={"source": source, **({"error": error} if error else {})},
         )
 
     def _run_due_evolve_schedule(self) -> TaskJob | None:
@@ -835,6 +1020,34 @@ class EvolveMixin:
             self.root,
         )
         return None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _scan_failure_notice(streak: EvidenceScanFailures) -> str:
+    """The one notice for a source whose evidence scans keep failing."""
+
+    error = clean_text(streak.last_error) or "unknown error"
+    if len(error) > 300:
+        error = error[:297].rstrip() + "..."
+    return (
+        f"⚠️ The {streak.source} evidence scan failed {streak.count} times in a row. "
+        f"Last error: {error}\n"
+        f"Automatic {streak.source} scans back off (next try in about "
+        f"{_wait_text(threshold_scan_backoff(streak.count))}, then at most every "
+        f"{_wait_text(THRESHOLD_SCAN_BACKOFF[-1])}) until one succeeds. "
+        f"/evolve scan {streak.source} retries now."
+    )
+
+
+def _wait_text(delay: timedelta) -> str:
+    minutes = max(1, round(delay.total_seconds() / 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = minutes / 60
+    return f"{hours:.0f} h" if hours >= 2 or minutes % 60 == 0 else f"{hours:.1f} h"
 
 
 def _evidence_source_selection(value: str) -> str:

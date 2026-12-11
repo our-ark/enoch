@@ -2944,7 +2944,11 @@ class EnochTelegramTests(unittest.TestCase):
             "Approved evolve candidate feedback-1 and handed it off to task #1.",
             client.sent[0][1],
         )
-        self.assertIn("Use /tasks to follow it", client.sent[0][1])
+        self.assertIn(
+            "Use /queue to follow it and /task retry 1 if it fails.",
+            client.sent[0][1],
+        )
+        self.assertNotIn("/tasks", client.sent[0][1])
         self.assertIn("feedback-1 [approved feedback] ship evolve approval", client.sent[0][1])
         self.assertIn("Evolve candidate feedback-1", queued.pending[0].text)
         self.assertIn("open a ready-for-review PR", queued.pending[0].text)

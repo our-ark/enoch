@@ -150,6 +150,14 @@ cursor. Malformed JSON, prose around JSON, an invalid schema, unknown
 references, timeout, or runtime failure records a failed scan and leaves all
 inputs pending. This makes retry lossless.
 
+Threshold scans back off per source after failures. The next threshold scan
+waits 5 minutes after one failure in a row, 30 minutes after two, 2 hours after
+three, and 6 hours after more. A completed scan resets the back-off. The streak
+comes from the scan journal, so it survives restarts. No threshold scan runs
+while agent runtime access is known to be unavailable. Forced scans ignore the
+back-off. The third failure in a row of a source sends the human one notice
+with the source and the last error.
+
 ## Evidence record and retention
 
 Evidence settings live at `.enoch/evidence.json`.
@@ -302,10 +310,18 @@ candidate-to-task event. The candidate immediately leaves the active pool.
 
 From that boundary onward, the task is the sole owner of queued, running,
 paused, completed, failed, cancelled, retry, worktree, commit, push, and review
-state. Use `/tasks` to inspect it and `/task retry <task_id>` after a failure.
+state. Use `/queue` to inspect it and `/task retry <task_id>` after a failure.
 Evolution does not mirror those states and does not require reconciliation
 after the handoff. `/evolve candidates all` retains the archived candidate
 snapshot for provenance and deduplication.
+
+When a task's PR lands, the task queue records a `landed` outcome on that task.
+Curation then labels the task's change `authoritative-body`, for any task. When
+the task came from a candidate and the PR went into the authoritative branch,
+Enoch also appends a realtime `promoted` event. It records actor `human`, the
+landed commit, and the merge authorization as the trigger (`/pr merge`,
+`pr-auto-merge:auto`, `pr-auto-merge:setting`, or `pending-merge`). `adopted`
+is not recorded yet.
 
 ## Command surface
 

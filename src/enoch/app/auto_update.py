@@ -32,12 +32,21 @@ _LOCK = threading.Lock()
 
 @dataclass(frozen=True)
 class LandedReview:
-    """A review Enoch just landed, as far as auto-update needs to know it."""
+    """A review Enoch just landed, as far as auto-update needs to know it.
+
+    ``revision`` and ``landed_at`` come from the forge's land result when it
+    reported the review landed (empty otherwise). ``trigger`` names the human
+    authorization the merge ran under (see enoch.app.reviews); evolution
+    records both when the review belongs to a candidate's task.
+    """
 
     label: str
     url: str = ""
     repository: str = ""
     base_branch: str = ""
+    revision: str = ""
+    landed_at: str = ""
+    trigger: str = ""
 
 
 @dataclass(frozen=True)

@@ -18,10 +18,24 @@ from enoch.evolution.core import (
     propose_evolve,
     remove_evolve_candidate,
 )
-from enoch.evolution.curation import curation_index_path, load_curations
+from enoch.evolution.curation import (
+    curation_index_path,
+    load_curations,
+    recent_completion_evidence,
+)
 from enoch.evolution.events import load_evolve_events, record_evolve_event
 from enoch.tasks.events import record_task_event
-from enoch.tasks.queue import task_queue_status
+from enoch.tasks.queue import (
+    begin_next_task,
+    complete_task,
+    enqueue_task,
+    landed_task_reviews,
+    record_task_review_outcome,
+    task_queue_status,
+)
+
+
+ENOCH_PR = "https://github.com/our-ark/enoch/pull/154"
 
 
 class EnochEvolveCurationTests(unittest.TestCase):
@@ -351,6 +365,103 @@ class EnochEvolveCurationTests(unittest.TestCase):
                 stored = load_evolve_candidates(root, include_inactive=True)[0]
 
             self.assertEqual(proposal.curation.status, "deterministic-fallback")
+            self.assertEqual(stored.status, "candidate")
+
+    def test_landed_review_makes_any_completed_task_authoritative_evidence(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            # An ordinary task, not linked to any candidate, whose PR landed.
+            task_id = _complete_queued_task(root, "Fix the evolve dashboard.", (ENOCH_PR,))
+            before = recent_completion_evidence((), root, authoritative_repository="our-ark/enoch")
+            record_task_review_outcome(ENOCH_PR, "landed", root)
+            landed = recent_completion_evidence((), root, authoritative_repository="our-ark/enoch")
+            without_repository = recent_completion_evidence((), root)
+            other_repository = recent_completion_evidence(
+                (), root, authoritative_repository="our-ark/adam"
+            )
+            reviews = landed_task_reviews(root, repository="Our-Ark/Enoch")
+
+        self.assertEqual(before[0]["completion_kind"], "open-or-unpromoted-body-change")
+        self.assertEqual(before[0]["resolution_authority"], "none")
+        self.assertEqual(landed[0]["task_id"], task_id)
+        self.assertEqual(landed[0]["completion_kind"], "authoritative-body-change")
+        self.assertEqual(landed[0]["resolution_authority"], "authoritative-body")
+        self.assertEqual(landed[0]["direct_candidate_ids"], [])
+        self.assertEqual(
+            landed[0]["evidence_refs"],
+            [f"task:{task_id}", f"pr:{ENOCH_PR}"],
+        )
+        # Only a landing on the authoritative repository counts.
+        self.assertEqual(without_repository[0]["resolution_authority"], "none")
+        self.assertEqual(other_repository[0]["resolution_authority"], "none")
+        self.assertEqual(reviews, {task_id: (ENOCH_PR,)})
+
+    def test_task_with_an_unlanded_review_is_not_authoritative(self) -> None:
+        other_pr = "https://github.com/our-ark/enoch/pull/155"
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            _complete_queued_task(root, "Fix two things.", (ENOCH_PR, other_pr))
+            record_task_review_outcome(ENOCH_PR, "landed", root)
+            record_task_review_outcome(other_pr, "closed", root)
+            evidence = recent_completion_evidence(
+                (), root, authoritative_repository="our-ark/enoch"
+            )
+
+        self.assertEqual(evidence[0]["resolution_authority"], "none")
+
+    def test_already_resolved_suggestion_backed_by_merged_pr_is_accepted(self) -> None:
+        candidate = _candidate("feedback", 1, title="Show merge outcomes in curation")
+        suggestion = {
+            "candidate_id": candidate.id,
+            "classification": "already-resolved",
+            "reason": "PR 154 landed the requested change on main.",
+        }
+        for landed in (False, True):
+            with self.subTest(landed=landed), TemporaryDirectory() as temp:
+                root = Path(temp)
+                _write_candidates(root, (candidate,))
+                task_id = _complete_queued_task(
+                    root,
+                    "Show merge outcomes in curation.",
+                    (ENOCH_PR,),
+                    result="Done.\nFiles:\n- src/enoch/evolution/curation.py",
+                )
+                if landed:
+                    record_task_review_outcome(ENOCH_PR, "landed", root)
+                proposal = propose_evolve(
+                    root,
+                    authoritative_repository="our-ark/enoch",
+                    curator=lambda _prompt, task=task_id: _response(
+                        remove=[
+                            {
+                                **suggestion,
+                                "evidence_refs": [f"task:{task}", f"pr:{ENOCH_PR}"],
+                            }
+                        ]
+                    ),
+                )
+                stored = load_evolve_candidates(root, include_inactive=True)[0]
+
+            if landed:
+                self.assertEqual(proposal.curation.status, "llm")
+                self.assertEqual(
+                    [
+                        (item.candidate_id, item.classification, item.evidence_refs)
+                        for item in proposal.curation.remove_suggestions
+                    ],
+                    [
+                        (
+                            candidate.id,
+                            "already-resolved",
+                            (f"task:{task_id}", f"pr:{ENOCH_PR}"),
+                        )
+                    ],
+                )
+            else:
+                # The unmerged PR still cannot back the suggestion.
+                self.assertEqual(proposal.curation.status, "deterministic-fallback")
+                self.assertIn("lacks authoritative evidence", proposal.curation.fallback_reason)
+            # A suggestion never removes anything by itself.
             self.assertEqual(stored.status, "candidate")
 
     def test_unknown_and_malformed_evidence_refs_are_rejected_without_mutation(self) -> None:
@@ -688,6 +799,22 @@ def _write_candidates(root: Path, candidates: tuple[EvolveCandidate, ...]) -> No
         ),
         encoding="utf-8",
     )
+
+
+def _complete_queued_task(
+    root: Path,
+    request: str,
+    review_urls: tuple[str, ...],
+    *,
+    result: str = "Done.",
+) -> int:
+    """Run one ordinary queued task to completion with the reviews it published."""
+
+    job = enqueue_task(42, request, root)
+    started = begin_next_task(root)
+    assert started is not None and started.id == job.id
+    complete_task(job.id, root, result, review_urls=review_urls)
+    return job.id
 
 
 def _record_completed_work(
