@@ -861,6 +861,10 @@ class EnochBrainTests(unittest.TestCase):
     @patch("enoch.brain.os.access", return_value=True)
     @patch("enoch.brain.Path.is_file", return_value=True)
     @patch("enoch.brain.shutil.which", return_value=None)
+    @patch(
+        "enoch.brain.DEFAULT_CODEX_PATHS",
+        ["/Applications/ChatGPT.app/Contents/Resources/codex"],
+    )
     def test_falls_back_to_default_codex_app_path(
         self,
         _which: MagicMock,
