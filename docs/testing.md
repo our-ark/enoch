@@ -17,6 +17,33 @@ is missing or below the project requirement. When that preflight fails, Doctor
 skips the suite instead of reporting downstream packaging failures as source
 regressions.
 
+## Local state isolation
+
+`tests/__init__.py` isolates tests from the machine running them, so the suite
+gives the same results on a developer machine, in a task worktree, and in CI:
+
+- The checkout's private state resolves to a temporary directory that is
+  cleared before each test. Persisted inbox receipts, config, and other
+  `.enoch` files never reach a test, and tests never write to them.
+  `ENOCH_ARTIFACT_HOME` is cleared, so artifacts stay in that directory too.
+- `CODEX_HOME` points to an empty temporary directory, and `ENOCH_CODEX_BIN`,
+  `ENOCH_CODEX_MODEL`, and `ENOCH_CODEX_REASONING_EFFORT` are cleared.
+- Automatic Codex discovery finds nothing: `codex` on `PATH` and the known
+  macOS app locations are hidden.
+
+Subprocesses inherit these environment variables. A test that clears
+`os.environ` drops them, so the state root, the Codex configuration path, and
+Codex discovery also have in-process fallbacks. A test that needs Codex
+supplies its own: it patches `enoch.brain.shutil.which`, sets `ENOCH_CODEX_BIN`
+to a fixture executable, or sets `CODEX_HOME` to a temporary directory.
+
+`tests/test_enoch_test_isolation.py` checks each fallback. It also runs the
+affected test modules in a copy of the checkout seeded with a corrupt inbox and
+its own Enoch config. That run's environment has a Codex executable on `PATH`
+and in `ENOCH_CODEX_BIN`, a Codex configuration, model overrides, and an
+artifact home. The modules must pass without invoking Codex or changing any of
+that state.
+
 ## Persistent test environment
 
 Doctor maintains a persistent, content-addressed virtualenv outside the
