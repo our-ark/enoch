@@ -140,10 +140,14 @@ class SeededLocalStateRegressionTests(unittest.TestCase):
             base = Path(temp)
             checkout = base / "checkout"
             ignored = shutil.ignore_patterns("__pycache__", "build", "*.egg-info", ".enoch")
+            # A descendant body inherits no libraries/; its libraries come from
+            # installed pins, so copy only the paths this checkout has.
             for directory in ("src", "tests", "libraries"):
-                shutil.copytree(ROOT / directory, checkout / directory, ignore=ignored)
+                if (ROOT / directory).is_dir():
+                    shutil.copytree(ROOT / directory, checkout / directory, ignore=ignored)
             for file in ("pyproject.toml", "genesis.toml"):
-                shutil.copy2(ROOT / file, checkout / file)
+                if (ROOT / file).is_file():
+                    shutil.copy2(ROOT / file, checkout / file)
 
             checkout_state = checkout / ".enoch"
             for provider in ("telegram", "chat"):
