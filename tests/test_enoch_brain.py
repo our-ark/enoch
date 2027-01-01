@@ -303,6 +303,84 @@ class EnochBrainTests(unittest.TestCase):
         self.assertEqual(args[args.index("--image") + 1], str(image))
         self.assertEqual(args[-1], "-")
 
+    def test_codex_exec_args_include_skip_git_repo_check(self) -> None:
+        fresh = brain._codex_exec_args(
+            "/usr/local/bin/codex",
+            Path("/tmp/project"),
+            "read-only",
+            "/tmp/out.jsonl",
+            persist_session=False,
+            session_id="",
+        )
+        resumed = brain._codex_exec_args(
+            "/usr/local/bin/codex",
+            Path("/tmp/project"),
+            "read-only",
+            "/tmp/out.jsonl",
+            persist_session=True,
+            session_id="session-123",
+        )
+
+        self.assertEqual(
+            fresh[:4],
+            ["/usr/local/bin/codex", "exec", "--skip-git-repo-check", "--cd"],
+        )
+        self.assertEqual(
+            resumed[:5],
+            [
+                "/usr/local/bin/codex",
+                "exec",
+                "--skip-git-repo-check",
+                "resume",
+                "session-123",
+            ],
+        )
+
+    @patch("enoch.brain.shutil.which")
+    def test_respond_does_not_fail_trusted_directory_check_outside_git_repo(
+        self, which: MagicMock
+    ) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            codex = root / "codex-fake"
+            codex.write_text(
+                "\n".join(
+                    [
+                        "#!/usr/bin/env python3",
+                        "import json, sys",
+                        'if "--skip-git-repo-check" not in sys.argv:',
+                        '    sys.stderr.write("Not inside a trusted directory and --skip-git-repo-check was not specified.\\n")',
+                        "    sys.exit(1)",
+                        'resumed = "resume" in sys.argv',
+                        'text = "resumed ok" if resumed else "fresh ok"',
+                        'print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}))',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            codex.chmod(0o755)
+            which.return_value = str(codex)
+
+            identity = load_identity()
+            fresh_answer = respond(identity, "hello", cwd=root)
+            save_codex_session(
+                CodexSessionState(
+                    key="telegram:42",
+                    session_id="session-123",
+                    turn_count=1,
+                    created_at="2026-06-18T00:00:00+00:00",
+                    updated_at="2026-06-18T00:00:00+00:00",
+                ),
+                root,
+            )
+            resumed_answer = respond(
+                identity, "again", cwd=root, session_key="telegram:42"
+            )
+
+        self.assertEqual(fresh_answer, "fresh ok")
+        self.assertEqual(resumed_answer, "resumed ok")
+
     @patch("enoch.brain.shutil.which", return_value="/usr/local/bin/codex")
     @patch("enoch.brain.subprocess.run")
     def test_missing_codex_login_raises_recoverable_access_error(
@@ -580,7 +658,7 @@ class EnochBrainTests(unittest.TestCase):
 
         args = run.call_args.args[0]
         prompt = run.call_args.kwargs["input"]
-        self.assertEqual(args[:4], ["/usr/local/bin/codex", "exec", "resume", "session-123"])
+        self.assertEqual(args[:5], ["/usr/local/bin/codex", "exec", "--skip-git-repo-check", "resume", "session-123"])
         self.assertIn('sandbox_mode="read-only"', args)
         self.assertEqual(prompt, "Human message:\nthe tenth turn")
         self.assertEqual(answer, "Still here")
@@ -626,7 +704,7 @@ class EnochBrainTests(unittest.TestCase):
 
         args = run.call_args.args[0]
         self.assertEqual(answer, "A cat")
-        self.assertEqual(args[:4], ["/usr/local/bin/codex", "exec", "resume", "session-123"])
+        self.assertEqual(args[:5], ["/usr/local/bin/codex", "exec", "--skip-git-repo-check", "resume", "session-123"])
         self.assertIn("--image", args)
         self.assertEqual(args[args.index("--image") + 1], str(image))
         self.assertEqual(args[-1], "-")
@@ -702,7 +780,7 @@ class EnochBrainTests(unittest.TestCase):
         args = run.call_args.args[0]
         prompt = run.call_args.kwargs["input"]
         self.assertEqual(answer, "Edited files")
-        self.assertEqual(args[:4], ["/usr/local/bin/codex", "exec", "resume", "session-123"])
+        self.assertEqual(args[:5], ["/usr/local/bin/codex", "exec", "--skip-git-repo-check", "resume", "session-123"])
         self.assertIn('sandbox_mode="danger-full-access"', args)
         self.assertEqual(prompt, "Human message:\nImplement the requested edit.")
         self.assertIsNotNone(state)
