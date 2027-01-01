@@ -773,6 +773,7 @@ def _codex_exec_args(
         args = [
             codex,
             "exec",
+            "--skip-git-repo-check",
             "resume",
             session_id,
             "-c",
@@ -789,6 +790,7 @@ def _codex_exec_args(
     args = [
         codex,
         "exec",
+        "--skip-git-repo-check",
         "--cd",
         str(cwd or Path.cwd()),
         "--sandbox",
