@@ -1,6 +1,6 @@
 """The single pin layer for Enoch's own libraries.
 
-Enoch installs its ``libraries/<name>`` packages instead of inheriting them:
+Enoch installs its pinned ``libraries/<name>`` packages instead of inheriting them:
 ``libraries/`` sits outside the Genesis body, so descendants get those
 packages by installing pinned requirements of the form
 
@@ -10,10 +10,12 @@ Only ``genesis.toml`` (``[[runtime_dependencies]].requirement``) and the root
 ``pyproject.toml`` carry these pins. Libraries depend on each other by name
 only (for example ``our-ark-provider-kit>=0.9``), so pip resolves a library's
 dependency to the pinned URL listed next to it at the top level.
+External-consumer-only packages such as mailbox-bridge are pinned separately
+by their adapter repositories, not by Enoch's root or Genesis manifests.
 
 Pull requests never edit pin lines. CI tests the pull request's own library
-code (:func:`apply_ci_override`). After a merge that changes ``libraries/``,
-Enoch opens one follow-up pull request that re-pins every library to that
+code (:func:`apply_ci_override`). After a merge that changes a pinned library,
+Enoch opens one follow-up pull request that re-pins its managed libraries to that
 main commit (``enoch.app.library_repin``). :func:`pin_status` drives both
 decisions. A pin-only change leaves every library tree unchanged, so it never
 asks for another re-pin.

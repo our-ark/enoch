@@ -10,7 +10,7 @@ Install `our-ark-provider-kit` and this package, pinned to compatible commits of
 python -m pip install ./libraries/provider-kit ./libraries/mailbox-bridge
 ```
 
-For consumers outside the checkout, reference the package as `our-ark-mailbox-bridge @ git+https://github.com/our-ark/enoch.git@<reviewed-commit>#subdirectory=libraries/mailbox-bridge` alongside the consumer's compatible pinned provider-kit dependency. The pin in a published consumer must be a real reviewed commit, not a moving branch. The core Enoch application does not require this optional library.
+For consumers outside the checkout, reference the package as `our-ark-mailbox-bridge @ git+https://github.com/our-ark/enoch.git@<reviewed-commit>#subdirectory=libraries/mailbox-bridge` alongside the consumer's compatible pinned provider-kit dependency. The pin in a published consumer must be a real reviewed commit, not a moving branch. The core Enoch application does not require this optional library. Unlike Enoch's built-in reference libraries, this external-consumer package is intentionally outside Enoch's root/Genesis pin set; each adapter owns its reviewed commit pin and compatibility tests.
 
 ## Adapter example
 
