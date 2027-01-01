@@ -1,6 +1,6 @@
 [project]
 name = "our-ark-mailbox-bridge"
-version = "0.1.0"
+version = "0.1.1"
 description = "Agent-neutral asynchronous filesystem mailbox transport for Our Ark providers."
 readme = "README.md"
 license = "Apache-2.0"
