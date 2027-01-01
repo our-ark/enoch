@@ -11,7 +11,7 @@ import unittest
 
 LIB = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(LIB / "src"), str(LIB.parent / "provider-kit" / "src")]
-from our_ark_mailbox_bridge import Mailbox, MailboxChatClient, MailboxError, MailboxRuntime
+from our_ark_mailbox_bridge import Mailbox, MailboxChatClient, MailboxError, MailboxRuntime, request_digest
 from our_ark_provider_kit.contracts import (
     AgentRuntime, AgentRuntimeCancelled, AgentRuntimeError, AgentRuntimeTimedOut,
     ChatProvider, ChatProviderError, RuntimeExecutionControl,
@@ -55,6 +55,29 @@ class MailboxTests(unittest.TestCase):
         self.box.submit_reply(rid, "nonce-2", "live")
         self.assertEqual(self.box.reply(rid, "nonce-2"), "live")
         self.assertIsNone(self.box.reply(rid, "nonce-1"))
+
+    def test_same_attempt_payload_replacement_rejects_old_digest(self):
+        rid = self.issue()
+        captured = self.box.pending_requests()[0]
+        original = request_digest(captured)
+        self.assertEqual(original, request_digest(dict(reversed(list(captured.items())))))
+        replacement = {**captured, "message": "changed under same attempt"}
+        self.box.issue(replacement)
+        with self.assertRaisesRegex(MailboxError, "content changed"):
+            self.box.submit_reply(rid, captured["attempt"], "old output",
+                                  expected_request_digest=original)
+        self.assertIsNone(self.box.reply(rid, captured["attempt"]))
+        self.box.submit_reply(rid, captured["attempt"], "new output",
+                              expected_request_digest=request_digest(replacement))
+        self.assertEqual(self.box.reply(rid, captured["attempt"]), "new output")
+
+    def test_digest_match_does_not_override_cancelled_attempt(self):
+        rid = self.issue()
+        captured = self.box.pending_requests()[0]
+        self.assertTrue(self.box.quarantine(rid, captured["attempt"], "cancel"))
+        with self.assertRaises(MailboxError):
+            self.box.submit_reply(rid, captured["attempt"], "late",
+                                  expected_request_digest=request_digest(captured))
 
     def test_legacy_consumer_file_compatibility(self):
         rid = self.issue()

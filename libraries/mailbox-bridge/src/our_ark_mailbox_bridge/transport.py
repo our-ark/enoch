@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,16 @@ def _safe_id(value: str) -> str:
             or any(ord(c) < 32 for c in value)):
         raise MailboxError("Invalid mailbox identifier.")
     return value
+
+
+def request_digest(payload: dict[str, Any]) -> str:
+    """Digest the captured JSON request, independent of field order/whitespace."""
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise MailboxError("Request cannot be canonically encoded.") from exc
+    return sha256(encoded).hexdigest()
 
 
 def _matched_text(payload: dict[str, Any] | None, request_id: str, attempt: str) -> str | None:
@@ -139,8 +150,14 @@ class Mailbox:
                 pending.append(request)
         return pending
 
-    def submit_reply(self, request_id: str, attempt: str, text: str) -> Path:
-        """Capture attempt at request-read time. Never restamp stale answers."""
+    def submit_reply(self, request_id: str, attempt: str, text: str, *,
+                     expected_request_digest: str | None = None) -> Path:
+        """Submit a captured attempt; optionally compare the complete request.
+
+        Capture request_digest(request) at read time. The digest comparison and
+        reply write share the cooperating writers' runtime lock. Legacy callers
+        may omit it, retaining request-ID/attempt correlation only.
+        """
         rid = _safe_id(request_id)
         if not isinstance(text, str) or not text.strip() or not isinstance(attempt, str) or not attempt.strip():
             raise MailboxError("Reply requires nonempty text and a captured attempt.")
@@ -151,6 +168,8 @@ class Mailbox:
                 raise MailboxError("Attempt was cancelled.")
             if not request or request.get("request_id") != rid or request.get("attempt") != attempt:
                 raise MailboxError("Request missing or attempt superseded.")
+            if expected_request_digest is not None and request_digest(request) != expected_request_digest:
+                raise MailboxError("Captured request content changed.")
             path = self.directory("outbox") / f"{rid}.json"
             if _matched_text(read_json(path), rid, attempt) is not None:
                 raise MailboxError("Attempt already answered.")
