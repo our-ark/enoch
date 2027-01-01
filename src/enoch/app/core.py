@@ -679,6 +679,12 @@ class EnochApplication(
             self.quota_warnings.start()
             self.runtime_access.start()
             while True:
+                # A SIGTERM/SIGINT can arrive inside a helper that catches
+                # Exception, consuming the ShutdownRequested raised by our
+                # signal handler. The process-wide signal latch remains set:
+                # never admit another poll after shutdown has been signalled.
+                if SHUTDOWN_SIGNALLED.is_set():
+                    raise ShutdownRequested("shutdown signal received")
                 try:
                     self.run_once()
                 except ShutdownRequested:
@@ -686,6 +692,8 @@ class EnochApplication(
                 except StaleDaemonEpoch:
                     raise
                 except Exception as error:
+                    if SHUTDOWN_SIGNALLED.is_set():
+                        raise ShutdownRequested("shutdown signal received") from error
                     print(f"Enoch {provider_label(self.channel_name)} polling error: {error}")
                     time.sleep(5)
         finally:
