@@ -89,14 +89,44 @@ class EnochPortableInstallTests(unittest.TestCase):
         from enoch.library_pins import read_pins
 
         pins = read_pins(ROOT)
-        libraries = sorted(path.name for path in (ROOT / "libraries").iterdir() if path.is_dir())
-        self.assertEqual(sorted({pin.library for pin in pins}), libraries)
+        libraries = {path.name for path in (ROOT / "libraries").iterdir() if path.is_dir()}
+        # External adapter libraries are pinned by their consumers, not by
+        # Enoch's root/reference install or inherited Genesis runtime.
+        external_only = {"mailbox-bridge"}
+        self.assertTrue(external_only <= libraries)
+        self.assertEqual({pin.library for pin in pins}, libraries - external_only)
         self.assertEqual(
             {pin.path for pin in pins},
             {"genesis.toml", "pyproject.toml"},
         )
-        # Every library is re-pinned together, to one main commit.
+        # Every Enoch-managed library is re-pinned together, to one main commit.
         self.assertEqual(len({pin.revision for pin in pins}), 1, pins)
+
+    def test_mailbox_bridge_is_consumer_owned_not_inherited(self) -> None:
+        bridge = _project_metadata(
+            ROOT / "libraries" / "mailbox-bridge" / "pyproject.toml"
+        )["project"]
+        project = _project_metadata(ROOT / "pyproject.toml")["project"]
+        manifest = _project_metadata(ROOT / "genesis.toml")
+        self.assertEqual(bridge["name"], "our-ark-mailbox-bridge")
+        self.assertNotIn("entry-points", bridge)
+        root_requirements = project["dependencies"] + [
+            requirement
+            for extra in project.get("optional-dependencies", {}).values()
+            for requirement in extra
+        ]
+        inherited_requirements = [
+            dependency["requirement"] for dependency in manifest["runtime_dependencies"]
+        ]
+        for requirement in root_requirements + inherited_requirements:
+            self.assertNotEqual(
+                re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", requirement).group(0),
+                bridge["name"],
+            )
+        self.assertNotIn(
+            "mailbox-bridge",
+            {dependency["name"] for dependency in manifest["runtime_dependencies"]},
+        )
 
     def test_every_pinned_library_resolves_from_the_checkout(self) -> None:
         manifest = _project_metadata(ROOT / "genesis.toml")

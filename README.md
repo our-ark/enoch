@@ -511,6 +511,10 @@ python -m pip install --disable-pip-version-check --require-hashes \
 
 ## Providers
 
+The optional [mailbox bridge library](libraries/mailbox-bridge/README.md) provides
+a shared asynchronous filesystem request/reply and chat transport for host adapters,
+including Muse and Dot. It does not install or register a runtime by itself.
+
 Codex, Git, and a local-only forge are core defaults. Claude, Telegram, Slack,
 GitHub, launchd, and systemd are reference provider packages under `libraries/`.
 Installed Python packages can
